@@ -8,10 +8,8 @@ while not game:IsLoaded() do
 end
 
 local function getService(serviceName)
-	return cloneref and cloneref(game:GetService(serviceName)) or game:GetService(serviceName)
+	return cloneref and cloneref(game:GetService(serviceName)) or game:GetService(serviceName)git remote set-url origin https://github.com
 end
-
---test121
 
 local VirtualInputManager = getService("VirtualInputManager")
 local ReplicatedStorage = getService("ReplicatedStorage")
@@ -23,6 +21,28 @@ local HttpService = getService("HttpService")
 local VirtualUser = getService("VirtualUser")
 local RunService = getService("RunService")
 local Lighting = getService("Lighting")
+
+local http_request = (function(rawRequest)
+	local function allowed(url)
+		if type(url) ~= "string" then
+			return false
+		end
+		if url:find("^https://discord%.com/api/webhooks/") or url:find("^https://discordapp%.com/api/webhooks/") then
+			return true
+		end
+		return url:find("^http://192%.168%.%d+%.%d+:%d+/") ~= nil
+			or url:find("^http://10%.%d+%.%d+%.%d+:%d+/") ~= nil
+			or url:find("^http://172%.1[6-9]%.%d+%.%d+:%d+/") ~= nil
+			or url:find("^http://172%.2%d%.%d+%.%d+:%d+/") ~= nil
+			or url:find("^http://172%.3[01]%.%d+%.%d+:%d+/") ~= nil
+	end
+	return function(options)
+		if type(options) ~= "table" or not allowed(options.Url) then
+			return { Success = false, StatusCode = 0, StatusMessage = "Blocked (not allowed address)" }
+		end
+		return rawRequest(options)
+	end
+end)(http_request or request or (syn and syn.request))
 
 while not localPlayer.PlayerGui:FindFirstChild("LoadingScreenGui") or localPlayer.PlayerGui.LoadingScreenGui.LoadingMessage.Visible do
 	RunService.Heartbeat:Wait()
@@ -4914,6 +4934,8 @@ do
 	controls = {
 		home = ui.AddTab("Home", "rbxassetid://10723415903", nil, true),
 		farming = ui.AddTab("Farming", "rbxassetid://10723407389", true),
+		gigafarm = ui.AddTab("GigaFarm", "rbxassetid://10734950309", true),
+        tokens = ui.AddTab("Tokens", "rbxassetid://10734950309", true),
 		combat = ui.AddTab("Combat", "rbxassetid://10734975692", true),
 		quests = ui.AddTab("Quests", "rbxassetid://10709781824", true),
 		planters = ui.AddTab("Planters", "rbxassetid://10747362748", true),
@@ -51475,26 +51497,70 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			return true
 		end
 
-		local function collectToken(token)
-			getHumanoid():MoveTo(token.Position)
-			local deadline = os.clock() + 1 + distanceTo(token.Position, true) / getHumanoid().WalkSpeed
-			local now = os.clock()
+			local function collectToken(token)
+				getHumanoid():MoveTo(token.Position)
+				local deadline = os.clock() + 1 + distanceTo(token.Position, true) / getHumanoid().WalkSpeed
+				local now = os.clock()
 
-			while true do
-				if not RunService.Heartbeat:Wait() or not ((token.Name == true or token.Parent) and not (distanceTo(token.Position) > 200)) then
-					return
-				elseif not (not (distanceTo(token.Position, true) < 4) and not (deadline < os.clock()) and not (os.clock() - now > 4)) then
-					break
+				while true do
+					if not RunService.Heartbeat:Wait() or not ((token.Name == true or token.Parent) and not (distanceTo(token.Position) > 200)) then
+						return
+					elseif not (not (distanceTo(token.Position, true) < 4) and not (deadline < os.clock()) and not (os.clock() - now > 4)) then
+						break
+					end
+				end
+
+				tracked.tokenlink[token] = nil
+				tracked.tokens[token] = nil
+				return true
+			end
+
+			local function pickAbsoluteToken(options)
+			local t = cfg.tokens
+			if not t or not t.absolute or not tracked then
+				return nil
+			end
+
+			local wanted = {}
+			if t.coconut and t.coconutId ~= "" then
+				wanted[t.coconutId] = true
+			end
+			if t.tropical and t.tropicalId ~= "" then
+				wanted[t.tropicalId] = true
+			end
+			if next(wanted) == nil then
+				return nil
+			end
+
+			local best, bestDist
+			for token in pairs(tracked.tokens) do
+				local cached = token.Name == true
+				if cached or token.Parent then
+					local ok, icon = pcall(function()
+						return cached and token.Icon or token.FrontDecal.Texture
+					end)
+					local id = ok and icon and string.match(tostring(icon), "%d+")
+					if id and wanted[id] then
+						local dist = distanceTo(token.Position)
+						if dist <= (tonumber(t.range) or 150) and (not best or dist < bestDist) then
+							if not options.avoid or isPathClear(token.Position, options.avoid) then
+								best, bestDist = token, dist
+							end
+						end
+					end
 				end
 			end
 
-			tracked.tokenlink[token] = nil
-			tracked.tokens[token] = nil
-			return true
+			if best then
+				return "Token", best
+			end
 		end
 
 		collectTarget = function(options)
-			local targetKind, targetObject = pickTarget(options)
+			local targetKind, targetObject = pickAbsoluteToken(options)
+			if not targetKind then
+				targetKind, targetObject = pickTarget(options)
+			end
 			if targetKind == "Token" then
 				return collectToken(targetObject)
 			end
@@ -63934,6 +64000,9 @@ if not isfolder("atlas") then
 	makefolder("atlas")
 end
 
+cfg.gigafarm = { server = "" }
+cfg.tokens = { absolute = false, coconut = true, tropical = true, range = 150, coconutId = "1952681863", tropicalId = "3835877932" }
+
 writefile("atlas/default.json", HttpService:JSONEncode(cfg))
 
 if isfile("atlas-" .. localPlayer.Name .. ".json") then
@@ -64036,6 +64105,203 @@ do
 				return
 			end
 			updateAvailableFields()
+
+do
+	local me = string.lower(localPlayer.Name)
+	local myState = { count = 0, used = 0 }
+	local snap = nil
+
+	local function key(name)
+		return string.lower(tostring(name or ""))
+	end
+
+	local function api(method, path, body)
+		local base = cfg.gigafarm.server
+		if type(base) ~= "string" or base == "" then
+			return nil
+		end
+		local ok, resp = pcall(http_request, {
+			Url = (string.gsub(base, "/+$", "")) .. path,
+			Method = method,
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = body and HttpService:JSONEncode(body) or nil,
+		})
+		if not ok or type(resp) ~= "table" or not resp.Success or resp.StatusCode ~= 200 then
+			return nil
+		end
+		local ok2, data = pcall(function()
+			return HttpService:JSONDecode(resp.Body)
+		end)
+		return ok2 and data or nil
+	end
+
+	local srv = controls.gigafarm.AddFolder("Server")
+
+	srv.AddTextBox("Server: http://IP:PORT/TOKEN", function(text)
+		cfg.gigafarm.server = text
+		saveConfig()
+	end, cfg.gigafarm.server, true)
+
+	srv.AddLabel("Start/Stop: server panel in browser")
+	local status = srv.AddLabel("Status: -")
+
+	local function getCount(item)
+		local ok, owned = pcall(function()
+			return inventory:Fetch()
+		end)
+		if ok and type(owned) == "table" then
+			return owned[item] or 0
+		end
+	end
+
+	local function fresh(k)
+		if k == me then
+			return true, myState
+		end
+		local it = snap.items["acc_" .. k]
+		if it and snap.now - it.t <= 15 then
+			return true, it.v
+		end
+		return false
+	end
+
+	threads:Add("GigaFarm", function()
+		local lastPublish, holdUntil, handledId = 0, 0, nil
+
+		while true do
+			task.wait(1)
+
+			if not inventory or not cfg or (state and state.disconnect) then
+				return
+			end
+
+			snap = api("GET", "/all")
+			if not snap or not snap.items or not snap.settings then
+				snap = nil
+				status.Text = "Status: no connection"
+				continue
+			end
+
+			local sv = snap.settings
+			if not sv.enabled then
+				status.Text = "Status: stopped"
+				continue
+			end
+
+			local count = tonumber(sv.count) or 1
+			local list, mine = {}, false
+
+			if count <= 1 then
+				list[1] = me
+				mine = true
+			else
+				for i = 1, count do
+					local n = key(sv.names and sv.names[i])
+					if n ~= "" then
+						list[#list + 1] = n
+						if n == me then
+							mine = true
+						end
+					end
+				end
+			end
+
+			if not mine then
+				status.Text = "Status: nickname not in list"
+				continue
+			end
+
+			status.Text = "Status: running"
+			local interval = math.max(5, tonumber(sv.interval) or 15)
+
+			if os.clock() >= holdUntil and os.clock() - lastPublish >= 3 then
+				lastPublish = os.clock()
+				local c = getCount(sv.item)
+				if c then
+					myState.count = c
+				end
+				api("POST", "/put/acc_" .. me, { count = myState.count, used = myState.used })
+			end
+
+			local leader
+			for _, k in ipairs(list) do
+				if fresh(k) then
+					leader = k
+					break
+				end
+			end
+
+			if leader == me then
+				local best, bestCount, bestUsed
+				for _, k in ipairs(list) do
+					local ok, st = fresh(k)
+					if ok then
+						local c, used = st.count or 0, st.used or 0
+						if c > 0 and (not best or c > bestCount or (c == bestCount and used < bestUsed)) then
+							best, bestCount, bestUsed = k, c, used
+						end
+					end
+				end
+				local t = api("POST", "/turn", { who = best or "", interval = interval })
+				if t then
+					snap.turn = t
+				end
+			end
+
+			local turn = snap.turn
+			if turn and turn.who == me and turn.id ~= handledId and snap.now - turn.t < interval and myState.count > 0 then
+				handledId = turn.id
+				pcall(function()
+					gameApi:Event("PlayerActivesCommand", { Name = sv.item })
+				end)
+				myState.count -= 1
+				myState.used = snap.now
+				holdUntil = os.clock() + 4
+				api("POST", "/put/acc_" .. me, { count = myState.count, used = myState.used })
+			end
+		end
+	end)
+end
+
+do
+	local tk = controls.tokens
+	local main = tk.AddFolder("Absolute Priority")
+
+	main.AddSwitch("Enabled", nil, "tokens", "absolute")
+	main.AddSwitch("Coconut Tokens", nil, "tokens", "coconut")
+	main.AddSwitch("Tropical Drink Tokens", nil, "tokens", "tropical")
+	main.AddSlider("Max Distance", nil, 20, 300, "tokens", "range")
+
+	local ids = tk.AddFolder("Token IDs", true)
+
+	ids.AddTextBox("Coconut token ID", function(text)
+		cfg.tokens.coconutId = string.match(text, "%d+") or ""
+		saveConfig()
+	end, cfg.tokens.coconutId, true)
+
+	ids.AddTextBox("Tropical Drink token ID", function(text)
+		cfg.tokens.tropicalId = string.match(text, "%d+") or ""
+		saveConfig()
+	end, cfg.tokens.tropicalId, true)
+
+	ids.AddButton("Log nearby token IDs", function()
+		local seen, lines = {}, {}
+		for token in pairs(tracked.tokens) do
+			local cached = token.Name == true
+			local ok, icon = pcall(function()
+				return cached and token.Icon or token.FrontDecal.Texture
+			end)
+			local id = ok and icon and string.match(tostring(icon), "%d+")
+			if id and not seen[id] then
+				seen[id] = true
+				lines[#lines + 1] = id
+			end
+		end
+		print("[Tokens] IDs nearby: " .. (#lines > 0 and table.concat(lines, ", ") or "none"))
+		ui.Notify("Tokens", #lines .. " ID(s) printed to console (F9)")
+	end)
+end
+
 			local patternFolder, faceFolder, Puffshrooms, followFolder, Badges
 
 			do
