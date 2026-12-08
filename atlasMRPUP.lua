@@ -35,6 +35,7 @@ local http_request = (function(rawRequest)
 			or url:find("^http://172%.1[6-9]%.%d+%.%d+:%d+/") ~= nil
 			or url:find("^http://172%.2%d%.%d+%.%d+:%d+/") ~= nil
 			or url:find("^http://172%.3[01]%.%d+%.%d+:%d+/") ~= nil
+			or url:find("^https://[%w%-]+%.trycloudflare%.com/") ~= nil
 	end
 	return function(options)
 		if type(options) ~= "table" or not allowed(options.Url) then
