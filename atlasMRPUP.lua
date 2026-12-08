@@ -8,7 +8,7 @@ while not game:IsLoaded() do
 end
 
 local function getService(serviceName)
-	return cloneref and cloneref(game:GetService(serviceName)) or game:GetService(serviceName)git remote set-url origin https://github.com
+	return cloneref and cloneref(game:GetService(serviceName)) or game:GetService(serviceName)
 end
 
 local VirtualInputManager = getService("VirtualInputManager")
