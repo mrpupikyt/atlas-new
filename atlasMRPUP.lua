@@ -17,6 +17,9 @@ local UserInputService = getService("UserInputService")
 local TeleportService = getService("TeleportService")
 local localPlayer = getService("Players").LocalPlayer
 local TweenService = getService("TweenService")
+local function noHook(target)
+	return target
+end
 local HttpService = getService("HttpService")
 local VirtualUser = getService("VirtualUser")
 local RunService = getService("RunService")
@@ -35,7 +38,6 @@ local http_request = (function(rawRequest)
 			or url:find("^http://172%.1[6-9]%.%d+%.%d+:%d+/") ~= nil
 			or url:find("^http://172%.2%d%.%d+%.%d+:%d+/") ~= nil
 			or url:find("^http://172%.3[01]%.%d+%.%d+:%d+/") ~= nil
-			or url:find("^https://[%w%-]+%.trycloudflare%.com/") ~= nil
 	end
 	return function(options)
 		if type(options) ~= "table" or not allowed(options.Url) then
@@ -1097,25 +1099,8 @@ stopMovement = function()
 	local humanoid = getHumanoid()
 
 	if humanoid.health ~= 0 then
-		local rootPart = getRootPart()
-		humanoid:MoveTo(rootPart.Position)
-
-		if cfg.vars.movement ~= "Tween" then
-			state.break1 = true
-		else
-			for _, child in ipairs(rootPart:GetChildren()) do
-				if child.ClassName == "AlignPosition" or child.ClassName == "AlignOrientation" then
-					child:Destroy()
-				end
-			end
-
-			if state.tweennoclip then
-				state.tweennoclip:Disconnect()
-				state.tweennoclip = nil
-			end
-
-			humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-		end
+		humanoid:MoveTo(getRootPart().Position)
+		state.break1 = true
 
 		if state.gyro then
 			state.gyro:Destroy()
@@ -1627,7 +1612,7 @@ do
 		end
 	end))
 
-	local title = _G.title and string.find(string.lower(_G.title), "atlas") and not string.find(string.lower(_G.title), "pre") and not string.find(string.lower(_G.title), "paid") and _G.title or "MrPup Atlas 1.1b"
+	local title = _G.title and string.find(string.lower(_G.title), "atlas") and not string.find(string.lower(_G.title), "pre") and not string.find(string.lower(_G.title), "paid") and _G.title or "MrPup Atlas 1.1a"
 	local uicolor = _G.uicolor and _G.uicolor or Color3.fromRGB(41, 74, 122)
 	local isDesktop = ScreenGui.AbsoluteSize.X >= 850 and ScreenGui.AbsoluteSize.Y >= 500
 
@@ -2641,15 +2626,15 @@ do
 
 				if not (not configTable or not configTable[configKey]) then
 					if not (not options or not options.Tween or cfg.vars.movement ~= "Walk") then
-						ui.Notify(text, "Tween must be enabled in config tab")
+						ui.Notify(text, "Not available: this feature needs tween movement, which was removed")
 						configTable[configKey] = false
 						saveConfig()
 
 						if callback then
 							callback(false)
 						end
-					elseif not (not options or not options.Hook or not (not isfunctionhooked or not restorefunction or not setthreadidentity or not getthreadidentity or getthreadidentity() < 8)) then
-						ui.Notify(text, "Your exploit does not support hooking functions")
+					elseif options and options.Hook then
+						ui.Notify(text, "Disabled: function hooks were removed from this build")
 						configTable[configKey] = false
 						saveConfig()
 
@@ -2682,9 +2667,9 @@ do
 
 				switch.MouseButton1Click:Connect(function()
 					if not isOn and options and options.Tween and cfg.vars.movement == "Walk" then
-						ui.Notify(text, "Tween must be enabled in config tab")
-					elseif not isOn and options and options.Hook and (not isfunctionhooked or not restorefunction or not setthreadidentity or not getthreadidentity or getthreadidentity() < 8) then
-						ui.Notify(text, "Your exploit does not support hooking functions")
+						ui.Notify(text, "Not available: this feature needs tween movement, which was removed")
+					elseif not isOn and options and options.Hook then
+						ui.Notify(text, "Disabled: function hooks were removed from this build")
 					elseif not isOn and options and options.FaceFires and not cfg.face.fires then
 						ui.Notify(text, "Face fires must be enabled")
 					elseif not isOn and options and options.Cannon and cfg.vars.movement == "Walk" and not cfg.vars.cannon then
@@ -5379,24 +5364,10 @@ do
 	}
 
 	if workspace:FindFirstChild("Collectibles") then
-		local function v69(target)
-			local distance = distanceTo(target)
-			local tween = TweenService:Create(getRootPart(), TweenInfo.new(distance / 200, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = CFrame.new(target) })
-			stopMovement()
-			logger.log("Collecting rare item")
-			state.fasttween = true
-			tween:Play()
-			tween.Completed:Wait()
-			task.wait(distance > 200 and 0.3 or 0.1)
-			state.fasttween = nil
-		end
-
 		connections:Add("collectibles", workspace.Collectibles.ChildAdded:Connect(function(n)
 			local u = n.FrontDecal.Texture
 
-			if cfg.detected.fastraretween and not state.stop and not state.fasttween and not state.stopfasttween and (state.rares[string.match(u, "%d+")] or state.rares.Sticker and n:FindFirstChild("Spots")) then
-				v69(n.Position)
-			elseif u == "rbxassetid://1629547638" then
+			if u == "rbxassetid://1629547638" then
 				tracked.tokenlink[n] = true
 			else
 				tracked.tokens[n] = true
@@ -6956,76 +6927,8 @@ local getAggroMobs, findPlanter, planterRewards, useItems, doAntChallenge, windS
 local convertHoney, nightMemoryMatch
 
 do
-	tweenTo = function(position2, gentle, skipCaveCheck)
-		if getHumanoid().Health == 0 then
-			error("return", 0)
-		end
-
-		local character = localPlayer.Character
-		local rootPart = getRootPart()
-		local humanoid = getHumanoid()
-
-		if not state.bees or not (not not (state.bees >= 15) and distanceTo(locations.GummyBearShop) < 500) then
-			if not skipCaveCheck and state.bees then
-				local raycastParams = RaycastParams.new()
-				raycastParams.FilterDescendantsInstances = { workspace.Cave }
-				raycastParams.FilterType = Enum.RaycastFilterType.Include
-				local toTarget = position2 - rootPart.Position
-
-				if workspace:Raycast(rootPart.Position, toTarget.unit * toTarget.magnitude, raycastParams) then
-					tweenTo(workspace.FlowerZones[state.bees >= 25 and "Mountain Top Field" or "Spider Field"].Position + Vector3.new(0, state.bees >= 25 and -20 or 60, 0), nil, true)
-				end
-			end
-		else
-			getHumanoid().Health = 0
-			localPlayer.CharacterAdded:Wait()
-			task.wait(1)
-			error("return", 0)
-		end
-
-		if cfg.vars.tweenspeed > 12 and _G.unlocktween ~= true then
-			cfg.vars.tweenspeed = 12
-		elseif cfg.vars.tweenspeed < 1 then
-			cfg.vars.tweenspeed = 1
-		end
-
-		stopMovement()
-		local maxVelocity = cfg.vars.tweenspeed * 10
-		local travelTime = distanceTo(position2) / maxVelocity
-		local AlignPosition = Instance.new("AlignPosition")
-		AlignPosition.Mode = Enum.PositionAlignmentMode.OneAttachment
-		AlignPosition.Attachment0 = rootPart.RootAttachment
-		AlignPosition.Responsiveness = gentle and 10 or 20
-		AlignPosition.MaxForce = math.huge
-		AlignPosition.MaxVelocity = maxVelocity
-		AlignPosition.Position = position2
-		AlignPosition.Parent = rootPart
-		local AlignOrientation = Instance.new("AlignOrientation")
-		AlignOrientation.Attachment0 = rootPart.RootAttachment
-		AlignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
-		AlignOrientation.RigidityEnabled = true
-		AlignOrientation.CFrame = rootPart.CFrame
-		AlignOrientation.Parent = rootPart
-		humanoid:ChangeState(Enum.HumanoidStateType.Physics)
-
-		state.tweennoclip = RunService.PreSimulation:Connect(function()
-			for n, n in ipairs(character:GetDescendants()) do
-				if n:IsA("BasePart") and n.CanCollide then
-					n.CanCollide = false
-				end
-			end
-		end)
-
-		local tweennoclip = state.tweennoclip
-		local now = os.clock()
-
-		while not (tweennoclip ~= state.tweennoclip or not (os.clock() - now < travelTime + 2) or not (os.clock() - now < 30) or not (not not (getHumanoid().Health > 0) and not not (distanceTo(position2) > 4))) do
-			RunService.Heartbeat:Wait()
-		end
-
-		if tweennoclip == state.tweennoclip then
-			stopMovement()
-		end
+	tweenTo = function()
+		error("return", 0)
 	end
 
 	local function travelTo(to, stepLabel)
@@ -7138,12 +7041,7 @@ do
 				input.pressKey(Enum.KeyCode.LeftShift)
 			end
 
-			if cfg.vars.movement ~= "Tween" then
-				travelTo(target, label)
-			else
-				target += Vector3.new(0, 7, 0)
-				tweenTo(target, gentleTween)
-			end
+			travelTo(target, label)
 
 			if distanceTo(target) > 10 then
 				error("return", 0)
@@ -7166,11 +7064,7 @@ do
 				input.pressKey(Enum.KeyCode.LeftShift)
 			end
 
-			if cfg.vars.movement ~= "Tween" then
-				travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
-			else
-				tweenTo(position + Vector3.new(0, (currentFieldName == "Coconut Field" or currentFieldName == "Stump Field") and 16 or 9, currentFieldName == "Coconut Field" and -10 or 0))
-			end
+			travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
 
 			if getFieldAt(getRootPart().Position) ~= currentField then
 				local field = getFieldAt(getRootPart().Position)
@@ -41936,19 +41830,6 @@ do
 						end
 					end)
 				end
-			else
-				local distance = distanceTo(tokenData.Pos)
-				local tween = TweenService:Create(getRootPart(), TweenInfo.new(distance / 200, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = CFrame.new(tokenData.Pos) })
-				stopMovement()
-				state.fasttween = true
-				tween:Play()
-				threadCount += 1
-
-				threads:Add(threadCount, function()
-					tween.Completed:Wait()
-					task.wait(distance > 200 and 0.3 or 0.1)
-					state.fasttween = nil
-				end)
 			end
 		end,
 		DupedTokenSpawn = function(owner, tokenData)
@@ -50950,12 +50831,6 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 
 			local now = os.clock()
-
-			if useTween then
-				local linear = Enum.EasingStyle.Linear
-				local out = Enum.EasingDirection.Out
-				TweenService:Create(getRootPart(), TweenInfo.new(distanceTo(object.Position) / 400, linear, out), { CFrame = CFrame.new(object.Position) }):Play()
-			end
 
 			while true do
 				if cloudMode then
@@ -64039,6 +63914,16 @@ if not state.config then
 	end
 end
 
+-- Tween movement and WalkSpeed changes removed: always walk with default speed
+cfg.vars.movement = "Walk"
+cfg.vars.walkspeedenabled = false
+cfg.combat.commandomethod = "Walk"
+cfg.combat.crabmethod = "Walk"
+cfg.detected.fastshowertween = false
+cfg.detected.fastcoconuttween = false
+cfg.detected.fastraretween = false
+cfg.detected.background = false
+
 if isfile("atlascache-" .. localPlayer.Name .. ".json") then
 	local ok, result = pcall(HttpService.JSONDecode, HttpService, readfile("atlascache-" .. localPlayer.Name .. ".json"))
 
@@ -64459,7 +64344,7 @@ end
 							if not isfunctionhooked(P) then
 								local u
 
-								u = hookfunction(P, newcclosure(function(...)
+								u = noHook(P, newcclosure(function(...)
 									local O = { ... }
 									local o, Z = O[1], O[2]
 									if not o or not Z or not tracked or tokenFilter:LocalFX(o, Z) then
@@ -65935,7 +65820,7 @@ which bees and get all 3 targets if
 						if not isfunctionhooked(updateAppearance) then
 							local originalUpdateAppearance = nil
 
-							originalUpdateAppearance = hookfunction(updateAppearance, newcclosure(function(row)
+							originalUpdateAppearance = noHook(updateAppearance, newcclosure(function(row)
 								originalUpdateAppearance(row)
 
 								if not (not row.Gui or not row.Gui.Parent or not row.File) then
@@ -65951,7 +65836,7 @@ which bees and get all 3 targets if
 						if not isfunctionhooked(setBeequipFile) then
 							local originalSetBeequipFile = nil
 
-							originalSetBeequipFile = hookfunction(setBeequipFile, function(inspector, beequipFile)
+							originalSetBeequipFile = noHook(setBeequipFile, function(inspector, beequipFile)
 								originalSetBeequipFile(inspector, beequipFile)
 								local boxQuality = inspector.GeneralInfoGuiBox.BoxQuality
 								boxQuality.Text = " Potential: " .. math.round(beequipFile.Q * 5 * 100) / 100
@@ -65967,7 +65852,7 @@ which bees and get all 3 targets if
 						if not isfunctionhooked(description) then
 							local originalDescription = nil
 
-							originalDescription = hookfunction(description, newcclosure(function(bundle)
+							originalDescription = noHook(description, newcclosure(function(bundle)
 								local bundleInfo = secureCall(gameApi.CyclingShopTools.GetBundleInfo, bundle.Type)
 								return (string.gsub(originalDescription(bundle), "Potential:[^\n]*", "Potential: " .. math.round(bundleInfo.Packs[1].Quality * 5 * 100) / 100))
 							end))
@@ -66243,7 +66128,7 @@ which bees and get all 3 targets if
 							if not isfunctionhooked(y) then
 								local P
 
-								P = hookfunction(y, newcclosure(function(...)
+								P = noHook(y, newcclosure(function(...)
 									local l = { ... }
 									local u, o = l[1], l[2]
 									if not u or not o or not tracked or tokenFilter:LocalFX(u, o) then
@@ -66550,7 +66435,7 @@ more accurate dodging]],
 							if not isfunctionhooked(y) then
 								local O
 
-								O = hookfunction(y, function(...)
+								O = noHook(y, function(...)
 									local H = { ... }
 									local G = H[1]
 
@@ -66655,68 +66540,6 @@ more accurate dodging]],
 				local Settings = config.AddFolder("Settings", true)
 				local cannonSwitch = nil
 				local jumpSwitch = nil
-				local tweenSpeedSlider = nil
-
-				local Movement2 = Movement.AddDropdown("Movement", { "Tween", "Walk" }, nil, function(newMovement, oldMovement)
-					if cannonSwitch then
-						if oldMovement ~= newMovement and threads:Get("Autofarm") then
-							threads:Cancel("Autofarm")
-							stopMovement()
-
-							if not state.stop and not (not cfg.autofarm.enabled or threads:Get("Autofarm")) then
-								threads:Add("Autofarm", autofarmLoop)
-							end
-						end
-
-						local beeGate = workspace.Gates:FindFirstChild("15 Bee Gate")
-
-						if beeGate then
-							beeGate.Frame.CanCollide = false
-						end
-
-						local isWalk = newMovement == "Walk"
-						cannonSwitch.SetVisible(isWalk)
-						jumpSwitch.SetVisible(isWalk)
-						tweenSpeedSlider.SetVisible(not isWalk)
-						Movement.Refresh()
-
-						pcall(function()
-							UserSettings().GameSettings.TouchCameraMovementMode = 1
-						end)
-
-						if newMovement ~= "Tween" then
-							if not (oldMovement ~= "Tween" or newMovement ~= "Walk") then
-								pcall(function()
-									for n, n in ipairs(workspace.Decorations["Diamond Mask Hall"]:GetChildren()) do
-										if n:FindFirstChild("TouchInterest") then
-											n.CanTouch = true
-										end
-									end
-
-									workspace.RetroEvent.RetroChallengePortal.Trigger.CanTouch = true
-									workspace.Decorations["30BeeZone"].Pit.CanTouch = true
-								end)
-							end
-						else
-							pcall(function()
-								for n, n in ipairs(workspace.Decorations["Diamond Mask Hall"]:GetChildren()) do
-									if n:FindFirstChild("TouchInterest") then
-										n.CanTouch = false
-									end
-								end
-
-								workspace.RetroEvent.RetroChallengePortal.Trigger.CanTouch = false
-								workspace.Decorations["30BeeZone"].Pit.CanTouch = false
-							end)
-						end
-					end
-				end, "vars", "movement", { Width = 250 })
-
-				if cfg.vars.movement == "Tween" then
-					cfg.vars.cannon = false
-					cfg.vars.jumpshortcuts = false
-				end
-
 				cannonSwitch = Movement.AddSwitch("Use Red Cannon", function(n)
 					setCannonPaths(n)
 				end, "vars", "cannon")
@@ -66726,80 +66549,7 @@ more accurate dodging]],
 				end, "vars", "jumpshortcuts")
 
 				controls["Use Red Cannon"] = cannonSwitch
-				local walkSpeedSlider = nil
-				local multiplierSlider = nil
-
-				if cfg.vars.walkspeed > 90 then
-					cfg.vars.walkspeed = 90
-				end
-
-				if cfg.vars.tweenspeed > 12 and _G.unlocktween ~= true then
-					cfg.vars.tweenspeed = 12
-				end
-
-				Movement.AddSwitch("Enable Walk Speed", function(enabled)
-					if not enabled then
-						threads:Cancel("walkspeed")
-					else
-						threads:Add("walkspeed", function()
-							while task.wait(0.1) do
-								if not cfg.vars.walkdynamic then
-									local walkspeed = cfg.vars.walkspeed
-
-									if getHumanoid().WalkSpeed < walkspeed then
-										local walkspeed2 = cfg.vars.walkspeed
-										getHumanoid().WalkSpeed = walkspeed2
-										continue
-									end
-								end
-
-								if cfg.vars.walkdynamic then
-									local modifiers = gameApi:Cache({ "ModifierCaches", "Value" })
-
-									if not (not modifiers or not modifiers.PlayerMovespeed or not modifiers.PlayerMovespeed._) then
-										local walkSpeed = modifiers.PlayerMovespeed._ * cfg.vars.walkspeed2
-
-										if cfg.vars.walkspeed < walkSpeed then
-											walkSpeed = cfg.vars.walkspeed
-										end
-
-										if getHumanoid().WalkSpeed < walkSpeed then
-											getHumanoid().WalkSpeed = walkSpeed
-										end
-									end
-								end
-							end
-						end)
-					end
-				end, "vars", "walkspeedenabled")
-
-				local dynamicSpeedSwitch = Movement.AddSwitch("Dynamic Walk Speed", function(n)
-					if walkSpeedSlider then
-						walkSpeedSlider.SetTitle(n and "Maximum Walk Speed" or "Walk Speed")
-						multiplierSlider.SetVisible(n)
-						Movement.Refresh()
-					end
-				end, "vars", "walkdynamic")
-
-				walkSpeedSlider = Movement.AddSlider("Walk Speed", nil, 30, 90, "vars", "walkspeed", { Left = true })
-				multiplierSlider = Movement.AddSlider("Walk Speed Multiplier", nil, 1, 2, "vars", "walkspeed2", { Left = true, Decimal = true })
-
-				tweenSpeedSlider = Movement.AddSlider("Tween Speed", function()
-					if threads:Get("Autofarm") then
-						threads:Cancel("Autofarm")
-						stopMovement()
-
-						if not state.stop and cfg.autofarm.enabled and not threads:Get("Autofarm") then
-							threads:Add("Autofarm", autofarmLoop)
-						end
-					end
-				end, 1, _G.unlocktween and 40 or 12, "vars", "tweenspeed", { Left = true })
-
-				Movement.AddLabel("Speeds above 70 and 8 are not recommended")
-				Movement.AddLabel("If your character is sliding or stuck on ledges change it")
 				Movement.Toggle(true, true)
-				dynamicSpeedSwitch.Set(cfg.vars.walkdynamic)
-				Movement2.Set(cfg.vars.movement)
 
 				Movement.AddButton("Copy Discord", function()
 					setclipboard("discord.gg/syncrypt")
@@ -67071,7 +66821,7 @@ Are you sure you want to enable it?]])
 							if not isfunctionhooked(u.Spawn) then
 								local P
 
-								P = hookfunction(u.Spawn, function(...)
+								P = noHook(u.Spawn, function(...)
 									if not ... or not tracked then
 										return P(...)
 									else
@@ -67079,13 +66829,13 @@ Are you sure you want to enable it?]])
 									end
 								end)
 
-								hookfunction(u.AnimateCollect, function()
+								noHook(u.AnimateCollect, function()
 								end)
 
-								hookfunction(u.Destroy, function()
+								noHook(u.Destroy, function()
 								end)
 
-								hookfunction(u.Update, function()
+								noHook(u.Update, function()
 								end)
 
 								tokenFilter.list[u.AnimateCollect] = true
@@ -67114,7 +66864,7 @@ Are you sure you want to enable it?]])
 							local o = require(ReplicatedStorage.LocalAmulets).CreatePlayerAmulets
 
 							if not isfunctionhooked(o) then
-								hookfunction(o, function()
+								noHook(o, function()
 								end)
 
 								tokenFilter.list[o] = true
@@ -67125,7 +66875,7 @@ Are you sure you want to enable it?]])
 							if not isfunctionhooked(o) then
 								local l
 
-								l = hookfunction(o, function(...)
+								l = noHook(o, function(...)
 									local G = { ... }
 									local u, y = G[1], G[2]
 									if not u or not y or not tracked or tokenFilter:LocalFX(u, y) then
@@ -67152,7 +66902,7 @@ Are you sure you want to enable it?]])
 							if not isfunctionhooked(O) then
 								local P
 
-								P = hookfunction(O, function(...)
+								P = noHook(O, function(...)
 									local H = { ... }
 									local G, L = H[1], H[2]
 									if not G or not L or not tracked or tokenFilter:LocalFX(G, L) then
@@ -67179,7 +66929,7 @@ Are you sure you want to enable it?]])
 							if not isfunctionhooked(y.Spawn) then
 								local P
 
-								P = hookfunction(y.Spawn, function(H)
+								P = noHook(y.Spawn, function(H)
 									if not H or not tracked then
 										return P(H)
 									else
@@ -67190,7 +66940,7 @@ Are you sure you want to enable it?]])
 								tokenFilter.list[y.Spawn] = true
 								local P
 
-								P = hookfunction(y.Destroy, function(H, Z)
+								P = noHook(y.Destroy, function(H, Z)
 									if not H or not tracked then
 										return P(H, Z)
 									else
@@ -67201,7 +66951,7 @@ Are you sure you want to enable it?]])
 								tokenFilter.list[y.Destroy] = true
 								local P
 
-								P = hookfunction(y.Charge, function(H)
+								P = noHook(y.Charge, function(H)
 									if not H or not tracked then
 										return P(H)
 									else
@@ -67212,7 +66962,7 @@ Are you sure you want to enable it?]])
 								tokenFilter.list[y.Charge] = true
 								local P
 
-								P = hookfunction(y.Uncharge, function(O)
+								P = noHook(y.Uncharge, function(O)
 									if not O or not tracked then
 										return P(O)
 									else
@@ -67246,7 +66996,7 @@ Are you sure you want to enable it?]])
 							if not isfunctionhooked(L.Spawn) then
 								local l
 
-								l = hookfunction(L.Spawn, function(u)
+								l = noHook(L.Spawn, function(u)
 									if tracked then
 										tokenFilter.StationSpawn(u)
 									else
@@ -67256,7 +67006,7 @@ Are you sure you want to enable it?]])
 
 								local l
 
-								l = hookfunction(L.AnimDestroy, function(u)
+								l = noHook(L.AnimDestroy, function(u)
 									if tracked then
 										tracked.precisemark[u.Id] = nil
 										tracked.marks[u.Id] = nil
@@ -67728,182 +67478,6 @@ Are you sure you want to enable it?]])
 				antiLagFolder.Toggle(true, true)
 				detectedFolder.AddLabel("Use this at your own risk")
 				local now2 = nil
-
-				local function flyTo(target, trackedCategory)
-					local now3, reachedNear = os.clock()
-					local rootPart = getRootPart()
-					local humanoid = getHumanoid()
-
-					for _, child in ipairs(rootPart:GetChildren()) do
-						if child.ClassName == "AlignPosition" or child.ClassName == "AlignOrientation" then
-							child:Destroy()
-						end
-					end
-
-					humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-					local AlignPosition = Instance.new("AlignPosition")
-					AlignPosition.Mode = Enum.PositionAlignmentMode.OneAttachment
-					AlignPosition.Attachment0 = rootPart.RootAttachment
-					AlignPosition.Responsiveness = 200
-					AlignPosition.MaxForce = math.huge
-					AlignPosition.MaxVelocity = 300
-					AlignPosition.Position = target.Position
-					AlignPosition.Parent = rootPart
-					local AlignOrientation = Instance.new("AlignOrientation")
-					AlignOrientation.Attachment0 = rootPart.RootAttachment
-					AlignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
-					AlignOrientation.RigidityEnabled = true
-					AlignOrientation.CFrame = rootPart.CFrame
-					AlignOrientation.Parent = rootPart
-					humanoid:ChangeState(Enum.HumanoidStateType.Physics)
-
-					while true do
-						if not state.fasttween then
-							if not RunService.Heartbeat:Wait() then
-								return
-							end
-
-							if not reachedNear and distanceTo(target.Position, true) < 4 then
-								humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
-								reachedNear = true
-							end
-
-							if not ((target.Name == true or target.Parent) and (target.Name ~= true or tracked[trackedCategory][target])) then
-								break
-							end
-
-							if not ((wait and 5 or 3) < os.clock() - now3) then
-								continue
-							end
-							break
-						else
-							return
-						end
-					end
-
-					AlignPosition:Destroy()
-					AlignOrientation:Destroy()
-					tracked[trackedCategory][target] = nil
-				end
-
-				detectedFolder.AddSwitch("Run without autofarm", function(enabled)
-					if not enabled or not (not state.stop and not threads:Get("fasttween")) then
-						if not enabled then
-							threads:Cancel("fasttween")
-						end
-					else
-						threads:Add("fasttween", function()
-							while RunService.Heartbeat:Wait() do
-								if not state.stop and not state.fasttween and not cfg.autofarm.enabled then
-									if getHumanoid().Health == 0 then
-										localPlayer.CharacterAdded:Wait()
-										task.wait(1)
-									end
-
-									local field = getFieldAt(getRootPart().Position)
-									local nearest = nil
-									local flying = nil
-
-									if cfg.autofarm.farmcombococonuts then
-										local comboamount = cfg.autofarm.comboamount
-										local comboamount2 = tracked.comboamount
-										local ok = comboamount == 0 or not comboamount2
-
-										if not ok then
-											local time = comboamount2.time
-											ok = os.clock() - time > 30 or comboamount2.amount < comboamount
-										end
-
-										if ok then
-											for k in pairs(tracked.combococonuts) do
-												if getFieldAt(k.Position) == field then
-													local distance = distanceTo(k.Position, true)
-
-													if not nearest or distance < nearest.d then
-														nearest = { d = distance, v = k }
-													end
-												end
-											end
-
-											if nearest then
-												local nearestTarget = nearest.v
-
-												if comboamount ~= 0 then
-													tracked.comboamount = {
-														time = os.clock(),
-														amount = nearestTarget.Name == true and nearestTarget.Points or tonumber(string.match(nearestTarget.GuiAttach.Gui.TextLabel.Text, "%d+")) or 1,
-													}
-												end
-
-												flying = true
-												flyTo(nearestTarget, "combococonuts")
-											end
-										end
-									end
-
-									if not flying and not (not cfg.detected.fastshowertween or not cfg.autofarm.farmshowers) then
-										for k in pairs(tracked.showers) do
-											local start = k.Name == true and k.Start or k.Transparency
-
-											if (not nearest or start < nearest.t) and getFieldAt(k.Position) == field then
-												nearest = { t = start, v = k }
-											end
-										end
-
-										if nearest then
-											flying = true
-											flyTo(nearest.v, "showers")
-										end
-									end
-
-									if not flying and not (not cfg.detected.fastcoconuttween or not cfg.autofarm.farmcoconuts and (not cfg.convert.coconut or not (cfg.convert.coconutAt <= localPlayer.CoreStats.Pollen.Value / localPlayer.CoreStats.Capacity.Value * 100))) then
-										for k in pairs(tracked.coconuts) do
-											local start = k.Name == true and k.Start or k.Transparency
-
-											if (not nearest or start < nearest.t) and getFieldAt(k.Position) == field then
-												nearest = { t = start, v = k }
-											end
-										end
-
-										if nearest then
-											flyTo(nearest.v, "coconuts")
-										end
-									end
-								end
-							end
-						end)
-					end
-				end, "detected", "background")
-
-				local fastShowerSwitch = nil
-
-				fastShowerSwitch = detectedFolder.AddSwitch("Fast Shower Tween", function(n)
-					if n and fastShowerSwitch and (not now2 or os.clock() - now2 > 4) then
-						now2 = os.clock()
-						fastShowerSwitch.Set(false)
-						ui.Notify("Fast Shower Tween", "This feature is detected and can get you reset.\nAre you sure you want to enable it?")
-					end
-				end, "detected", "fastshowertween")
-
-				local fastCoconutSwitch = nil
-
-				fastCoconutSwitch = detectedFolder.AddSwitch("Fast Coconut Tween", function(n)
-					if n and fastCoconutSwitch and (not now2 or os.clock() - now2 > 4) then
-						now2 = os.clock()
-						fastCoconutSwitch.Set(false)
-						ui.Notify("Fast Coconut Tween", "This feature is detected and can get you reset.\nAre you sure you want to enable it?")
-					end
-				end, "detected", "fastcoconuttween")
-
-				local fastRareSwitch = nil
-
-				fastRareSwitch = detectedFolder.AddSwitch("Fast Tween To Rares", function(n)
-					if n and fastRareSwitch and (not now2 or os.clock() - now2 > 4) then
-						now2 = os.clock()
-						fastRareSwitch.Set(false)
-						ui.Notify("Fast Tween To Rares", "This feature is detected and can get you reset.\nAre you sure you want to enable it?")
-					end
-				end, "detected", "fastraretween")
 
 				local eggIconIds = {
 					Sticker = "Sticker",
