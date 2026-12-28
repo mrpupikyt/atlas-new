@@ -176,6 +176,7 @@ local cfg = {
 		farmbubbles = false,
 		farmcoconuts = true,
 		farmdupedtokens = true,
+		farmglitchedfield = false,
 		farmfireflies = false,
 		farmfires = false,
 		farmfuzzbombs = false,
@@ -1483,6 +1484,7 @@ local ScreenGui = Instance.new("ScreenGui")
 local mobileToggleButton, controls, currentField, position, currentFieldName, vector, availableFields, setField, getFieldAt, isPathClear
 local randomFieldPosition, updateAvailableFields, tracked, watchBalloons, watchClouds, watchDupedTokens, watchStations, watchAlerts, watchFlames, watchFlowers
 local watchBlooms, watchNpcBees, watchRbcMobs, findMeteor
+local glitch = {}
 
 do
 	ScreenGui.ScreenInsets = Enum.ScreenInsets.None
@@ -5832,37 +5834,41 @@ do
 	end
 
 	watchDupedTokens = function(enable)
-		if not enable or connections:Get("dupedtokens") then
-			if not enable and not cfg.autoquest.dupedtokens and not cfg.autofarm.farmdupedtokens then
-				connections:Cancel("dupedtokens")
-				connections:Cancel("dupedtokens2")
+		if not enable and (cfg.autoquest.dupedtokens or cfg.autofarm.farmdupedtokens or cfg.autofarm.farmglitchedfield) then return end
+		local camera = workspace.CurrentCamera or workspace:FindFirstChild("Camera")
+		local folder = enable and camera and camera:FindFirstChild("DupedTokens") or nil
+		if folder == glitch.folder and (not folder or connections:Get("dupedtokens")) then return end
+		connections:Cancel("dupedtokens")
+		connections:Cancel("dupedtokens2")
+		for _, list in ipairs({ tracked.dupedtokens, tracked.dupedsmiley, tracked.dupedbear }) do
+			for key in pairs(list) do
+				if typeof(key) == "Instance" then list[key] = nil end
 			end
-		else
-			local DupedTokens = workspace.Camera:FindFirstChild("DupedTokens")
-			if not DupedTokens then
-				return
-			end
-
-			connections:Add("dupedtokens", DupedTokens.ChildAdded:Connect(function(child)
-				local FrontDecal = child:FindFirstChild("FrontDecal")
-
-				if not FrontDecal or not (FrontDecal.Texture == "rbxassetid://1472425802" or FrontDecal.Texture == "rbxassetid://1472580249" or FrontDecal.Texture == "rbxassetid://1472532912" or FrontDecal.Texture == "rbxassetid://2032949183" or FrontDecal.Texture == "rbxassetid://1472491940" or FrontDecal.Texture == "rbxassetid://1489734171" or FrontDecal.Texture == "rbxassetid://1837410537") then
-					if not FrontDecal or FrontDecal.Texture ~= "http://www.roblox.com/asset/?id=5877939956" then
-						tracked.dupedtokens[child] = { decal = FrontDecal, time = os.clock() }
-					else
-						tracked.dupedsmiley[child] = os.clock()
-					end
-				else
-					tracked.dupedbear[child] = os.clock()
-				end
-			end))
-
-			connections:Add("dupedtokens2", DupedTokens.ChildRemoved:Connect(function(child)
-				tracked.dupedbear[child] = nil
-				tracked.dupedsmiley[child] = nil
-				tracked.dupedtokens[child] = nil
-			end))
 		end
+		glitch.folder = folder
+		if not folder then return end
+
+		local function register(child)
+			if not child:IsA("BasePart") or child.Parent ~= folder then return end
+			local FrontDecal = child:FindFirstChild("FrontDecal")
+
+			if not FrontDecal or not (FrontDecal.Texture == "rbxassetid://1472425802" or FrontDecal.Texture == "rbxassetid://1472580249" or FrontDecal.Texture == "rbxassetid://1472532912" or FrontDecal.Texture == "rbxassetid://2032949183" or FrontDecal.Texture == "rbxassetid://1472491940" or FrontDecal.Texture == "rbxassetid://1489734171" or FrontDecal.Texture == "rbxassetid://1837410537") then
+				if not FrontDecal or not FrontDecal.Texture:find("5877939956", 1, true) then
+					tracked.dupedtokens[child] = { decal = FrontDecal or { Texture = "" }, time = os.clock() }
+				else
+					tracked.dupedsmiley[child] = os.clock()
+				end
+			else
+				tracked.dupedbear[child] = os.clock()
+			end
+		end
+		connections:Add("dupedtokens", folder.ChildAdded:Connect(register))
+		connections:Add("dupedtokens2", folder.ChildRemoved:Connect(function(child)
+			tracked.dupedbear[child] = nil
+			tracked.dupedsmiley[child] = nil
+			tracked.dupedtokens[child] = nil
+		end))
+		for _, child in ipairs(folder:GetChildren()) do register(child) end
 	end
 
 	watchStations = function(enable)
@@ -6931,7 +6937,7 @@ do
 		error("return", 0)
 	end
 
-	local function travelTo(to, stepLabel)
+	local function travelTo(to, stepLabel, glitchGoal)
 		if getHumanoid().Health == 0 then
 			error("return", 0)
 		end
@@ -6954,6 +6960,7 @@ do
 		end
 
 		for _, waypoint in ipairs(path) do
+			glitch.check(glitchGoal)
 			if not (not state.break1 and getHumanoid().Health ~= 0) then
 				break
 			end
@@ -7009,6 +7016,7 @@ do
 			getHumanoid():MoveTo(waypoint.Position)
 
 			while distanceTo(waypoint.Position, true) > 4 do
+				glitch.check(glitchGoal)
 				if not RunService.Heartbeat:Wait() then
 					break
 				end
@@ -7051,7 +7059,7 @@ do
 		end
 	end
 
-	goToField = function()
+	goToField = function(glitchGoal)
 		if getFieldAt(getRootPart().Position) ~= currentField then
 			if not state.fasttween then
 				state.stopface = true
@@ -7064,7 +7072,7 @@ do
 				input.pressKey(Enum.KeyCode.LeftShift)
 			end
 
-			travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName)
+			travelTo(position + Vector3.new(0, 0, currentFieldName == "Coconut Field" and -10 or 0), currentFieldName, glitchGoal)
 
 			if getFieldAt(getRootPart().Position) ~= currentField then
 				local field = getFieldAt(getRootPart().Position)
@@ -50833,6 +50841,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			local now = os.clock()
 
 			while true do
+				glitch.check()
 				if cloudMode then
 					if not ((buffs.Cloud and buffs.Cloud.Size.Y.Scale or 0) < 0.8) then
 						return
@@ -51352,6 +51361,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			local now = os.clock()
 
 			while true do
+				glitch.check()
 				if not RunService.Heartbeat:Wait() then
 					return
 				else
@@ -51379,6 +51389,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				local now = os.clock()
 
 				while true do
+					glitch.check()
 					if not RunService.Heartbeat:Wait() or not ((token.Name == true or token.Parent) and not (distanceTo(token.Position) > 200)) then
 						return
 					elseif not (not (distanceTo(token.Position, true) < 4) and not (deadline < os.clock()) and not (os.clock() - now > 4)) then
@@ -51524,6 +51535,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 		end
 
 		farmStep = function(options)
+			glitch.check()
 			if not collectTarget(options) and not options.ignoreflower and (not nextMoveTime or nextMoveTime < os.clock()) then
 				local target = randomFieldPosition(options)
 
@@ -51610,6 +51622,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 
 			for i, move in ipairs(pattern) do
+				glitch.check()
 				if getHumanoid().Health == 0 then
 					error("return", 0)
 				elseif i ~= 1 then
@@ -55691,6 +55704,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 
 			while not (not cfg.convert.convertHoney and not cfg.convert.convertHiveBalloon or not shouldConvert(nil, true)) do
+				glitch.check()
 				if not RunService.Heartbeat:Wait() then
 					break
 				end
@@ -56159,6 +56173,249 @@ local function destroyTotems()
 				end
 			end
 		end
+	end
+end
+
+-- Farm Glitched Field uses the existing Autofarm coroutine as the only movement owner.
+do
+	local alerts
+	local expires, seen, held, nextScan = {}, setmetatable({}, { __mode = "k" }), nil, 0
+	local current, moveAt, nextPick, target, started = nil, 0, 0, nil, 0
+	local skipUntil = setmetatable({}, { __mode = "k" })
+	local groups = { "dupedsmiley", "dupedtokens", "dupedbear" }
+	local markers = { "Glitched", "Glitch", "GlitchedField", "Corrupted", "FieldCorruption", "Field Corruption", "Corruption" }
+	local observedBuff, lostBuff, nextBuff = false, nil, 0
+
+	local function normalize(text)
+		return (text:gsub("<.->", ""):lower():gsub("%s+", " "))
+	end
+
+	-- Keep independent deadlines. An older notice cannot cancel a later one.
+	local function notice(label)
+		if seen[label] or not (label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox")) then return end
+		local message = normalize(label.Text)
+		local science = message:find("science bear", 1, true)
+		local digital = message:find("digital bee", 1, true)
+		if not (science or digital) or not (message:find("corrupt", 1, true)
+			or message:find("glitching out", 1, true) or message:find("glitched the", 1, true)) then return end
+		for _, zone in ipairs(workspace.FlowerZones:GetChildren()) do
+			local name = zone.Name
+			if zone:IsA("BasePart") and message:find(name:lower(), 1, true) then
+				seen[label] = true
+				-- Announcement-only fallback. Live markers and the field buff can outlast it.
+				local seconds = science and 240 or 180
+				local minutes = tonumber(message:match("for%s+(%d+)%s*min"))
+				if minutes and minutes > 0 and minutes <= 15 then seconds = minutes * 60 end
+				expires[name] = math.max(expires[name] or 0, os.clock() + seconds)
+				nextScan = 0
+				return
+			end
+		end
+	end
+
+	-- Remember recent notices even if the switch is turned on halfway through an effect.
+	local function bindAlerts()
+		local gui = localPlayer.PlayerGui:FindFirstChild("ScreenGui")
+		local panel = gui and gui:FindFirstChild("Alerts")
+		if panel == alerts then return end
+		connections:Cancel("fieldCorruptionAlerts")
+		alerts = panel
+		if not alerts then return end
+		connections:Add("fieldCorruptionAlerts", alerts.DescendantAdded:Connect(function(label)
+			RunService.Heartbeat:Wait()
+			if tracked and label.Parent then notice(label) end
+		end))
+		for _, label in ipairs(alerts:GetDescendants()) do
+			if label:IsA("GuiObject") and label.Visible then notice(label) end
+		end
+	end
+	bindAlerts()
+
+	local function positive(value)
+		return value == true or (type(value) == "number" and value > 0)
+	end
+
+	local function marked(zone)
+		for _, key in ipairs(markers) do
+			if positive(zone:GetAttribute(key)) then return true end
+			local marker = zone:FindFirstChild(key)
+			if marker then
+				if marker:IsA("ValueBase") then
+					if positive(marker.Value) then return true end
+				elseif marker:IsA("ParticleEmitter") or marker:IsA("BillboardGui") or marker:IsA("Beam") then
+					if marker.Enabled then return true end
+				elseif marker:IsA("Folder") and #marker:GetChildren() > 0 then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	local function eachDupe(visit)
+		for _, group in ipairs(groups) do
+			for key, entry in pairs(tracked[group]) do
+				local token = typeof(key) == "Instance" and key or entry
+				if (typeof(token) == "Instance" and token.Parent and token:IsA("BasePart"))
+					or (type(token) == "table" and token.Name == true and token.Position) then
+					local zone = getFieldAt(token.Position - Vector3.new(0, 10, 0))
+					if zone then visit(token, zone, group) end
+				end
+			end
+		end
+	end
+
+	local function markEffects(visible)
+		local particles = workspace:FindFirstChild("Particles")
+		if not particles then return end
+		for _, effect in ipairs(particles:GetChildren()) do
+			if table.find(markers, effect.Name) then
+				local point
+				if effect:IsA("BasePart") then
+					point = effect.Position
+				elseif effect:IsA("Attachment") then
+					point = effect.WorldPosition
+				elseif effect:IsA("Model") then
+					point = effect:GetPivot().Position
+				end
+				local zone = point and getFieldAt(point)
+				if zone then visible[zone.Name] = true end
+			end
+		end
+	end
+
+	local function choose()
+		if not cfg.autofarm.farmglitchedfield or not cfg.autofarm.enabled or state.stop then return end
+		local now = os.clock()
+		if now < nextScan then return held end
+		nextScan = now + 0.5
+		bindAlerts()
+		watchDupedTokens(true)
+		local standing = getFieldAt(getRootPart().Position)
+		local visible = {}
+		markEffects(visible)
+		eachDupe(function(_, zone)
+			visible[zone.Name] = true
+		end)
+		-- The existing local buff tile can confirm a longer Digital Bee effect.
+		if standing and availableFields[standing.Name] and (not held or standing.Name == held)
+			and now >= nextBuff and gameApi.BuffTile then
+			nextBuff = now + 1
+			local ok, tile = pcall(gameApi.BuffTile, "Field Corruption")
+			if ok and tile then
+				observedBuff, lostBuff = true, nil
+				expires[standing.Name] = math.max(expires[standing.Name] or 0, now + 5)
+			elseif ok and held and observedBuff then
+				lostBuff = lostBuff or now
+				if now - lostBuff >= 2 then
+					expires[held], observedBuff, lostBuff = nil, false, nil
+				end
+			end
+		end
+		local best, bestDistance
+		for name in pairs(availableFields) do
+			local zone = workspace.FlowerZones:FindFirstChild(name)
+			if zone and availableFields[name] then
+				if visible[name] then expires[name] = math.max(expires[name] or 0, now + 5) end
+				if (expires[name] or 0) > now or marked(zone) then
+					local distance = name == held and -2 or zone == standing and -1 or distanceTo(zone.Position, true)
+					if not best or distance < bestDistance or (distance == bestDistance and name < best) then
+						best, bestDistance = name, distance
+					end
+				end
+			end
+		end
+		if held ~= best then
+			observedBuff, lostBuff, nextBuff = false, nil, 0
+			held = best
+		end
+		return held
+	end
+
+	function glitch.toggle(enabled)
+		held, nextScan, target, nextPick, moveAt = nil, 0, nil, 0, 0
+		observedBuff, lostBuff, nextBuff = false, nil, 0
+		table.clear(skipUntil)
+		watchDupedTokens(enabled)
+	end
+
+	-- Yield only at a safe boundary in Autofarm. Never cancel another task's movement.
+	function glitch.check(expected)
+		if not expected and not cfg.autofarm.farmglitchedfield then return end
+		local owner = threads:Get("Autofarm")
+		if owner and coroutine.running() == owner and choose() ~= expected then
+			error("return", 0)
+		end
+	end
+
+	local function pick(now)
+		if target and now - started >= 6 then
+			skipUntil[target] = now + 2
+			target = nil
+		end
+		local best, score
+		eachDupe(function(token, zone, group)
+			if zone ~= currentField or (skipUntil[token] or 0) > now then return end
+			local distance = distanceTo(token.Position, true)
+			-- Finish charging the current token instead of oscillating between neighbors.
+			local cost = token == target and -2 or group == "dupedsmiley" and -1 or distance
+			if not score or cost < score then best, score = token, cost end
+		end)
+		return best
+	end
+
+	-- Between duplicates collect only local tokens, which can generate new duplicates.
+	local function ordinaryTarget()
+		local best, bestDistance
+		for _, list in ipairs({ tracked.tokenlink, tracked.tokens }) do
+			for token in pairs(list) do
+				if token.Name == true or token.Parent then
+					local distance = distanceTo(token.Position, true)
+					if distance > 3 and (not bestDistance or distance < bestDistance)
+						and getFieldAt(token.Position) == currentField then
+						best, bestDistance = token.Position, distance
+					end
+				end
+			end
+			if best then return best end
+		end
+		return randomFieldPosition({})
+	end
+
+	function glitch.step()
+		local name = choose()
+		if current ~= name then
+			current, target, nextPick, moveAt = name, nil, 0, 0
+			nextMoveTime = nil
+			if name then
+				logger.log("Farm Glitched Field", name)
+			else
+				logger.log("Farm Glitched Field finished")
+			end
+		end
+		if not name then return false end
+		if os.clock() < nextPick and currentFieldName == name then return true end
+		setField(name)
+		goToField(name)
+		if choose() ~= name then return true end
+		local now = os.clock()
+		nextPick = now + 0.1
+		local token = pick(now)
+		if token ~= target then
+			target, started, moveAt = token, now, 0
+		end
+		if now >= moveAt then
+			if target then
+				local p = target.Position
+				getHumanoid():MoveTo(Vector3.new(p.X, getRootPart().Position.Y, p.Z))
+				moveAt = now + 0.3
+			else
+				local point = ordinaryTarget()
+				if point then getHumanoid():MoveTo(point) end
+				moveAt = now + 0.45
+			end
+		end
+		return true
 	end
 end
 
@@ -63706,7 +63963,9 @@ do
 					end
 
 					closePopups()
+					if glitch.step() then return end
 					v127()
+					if glitch.step() then return end
 					v134()
 				end)
 
@@ -64305,6 +64564,10 @@ end
 				farmFolder.AddSwitch("Farm Duped Tokens", function(n)
 					watchDupedTokens(n)
 				end, "autofarm", "farmdupedtokens")
+
+				farmFolder.AddSwitch("Farm Glitched Field", glitch.toggle, "autofarm", "farmglitchedfield", {
+					Tooltip = "Prioritize corrupted fields and all duped tokens. Resume normal farming when the effect ends.",
+				})
 
 				farmFolder.AddSlider("Smiley Token Wait Duration (secs)", nil, 0, 8, "autofarm", "smileytime", { Left = true })
 
