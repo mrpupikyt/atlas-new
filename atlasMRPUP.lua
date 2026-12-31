@@ -147,6 +147,7 @@ local cfg = {
 		jumpshortcuts = false,
 		cannon = false,
 	},
+	gigafarm = { server = "", fieldfarm = false, maincatcher = false, mainfield = "None", inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
 	autofarm = {
 		enabled = false,
 		autosprinkler = false,
@@ -166,6 +167,9 @@ local cfg = {
 		autoscorchingstar = true,
 		scorchingscore = 0,
 		autoguidingstar = false,
+		farmingforguiding = false,
+		guidingpriority = true,
+		guidingexcluded = false,
 		guidingfieldblacklist = false,
 		smileytime = 4,
 		farmcombococonuts = true,
@@ -1484,7 +1488,17 @@ local ScreenGui = Instance.new("ScreenGui")
 local mobileToggleButton, controls, currentField, position, currentFieldName, vector, availableFields, setField, getFieldAt, isPathClear
 local randomFieldPosition, updateAvailableFields, tracked, watchBalloons, watchClouds, watchDupedTokens, watchStations, watchAlerts, watchFlames, watchFlowers
 local watchBlooms, watchNpcBees, watchRbcMobs, findMeteor
-local glitch = {}
+local glitch, guiding, giga = {}, {}, {}
+
+local function availableZone(name)
+	if not availableFields[name] then return nil end
+	return workspace.FlowerZones:FindFirstChild(name)
+end
+
+local function gigaActive()
+	local options = cfg.gigafarm
+	return options and (options.fieldfarm or options.maincatcher)
+end
 
 do
 	ScreenGui.ScreenInsets = Enum.ScreenInsets.None
@@ -5661,7 +5675,7 @@ do
 				tracked.meteors[n] = true
 			end
 
-			if n.Size.X < 10 and cfg.autofarm.farmshowers then
+			if n.Size.X < 10 and (cfg.autofarm.farmshowers or gigaActive()) then
 				tracked.showers[n] = os.time()
 			elseif n.Size.X > 38 then
 				tracked.crabcoconuts[n] = os.time()
@@ -5669,7 +5683,7 @@ do
 				if state.coconuts then
 					state.coconuts += 1
 				end
-			elseif n.Size.X > 20 and n.Size.X < 40 and (cfg.autofarm.farmcoconuts or cfg.autofarm.farmcombococonuts or cfg.convert.coconut) then
+			elseif n.Size.X > 20 and n.Size.X < 40 and (cfg.autofarm.farmcoconuts or cfg.autofarm.farmcombococonuts or cfg.convert.coconut or gigaActive()) then
 				if n:FindFirstChild("GuiAttach") then
 					tracked.combococonuts[n] = true
 				else
@@ -6804,7 +6818,105 @@ local function findPath(from, to, useCannon, nodes, links)
 	return pathPoints
 end
 
-local function walkTo(target, timeout, range)
+-- Inspire landing targets. Reference: https://github.com/Chris12089/atlasbss/tree/ef8bd446e10f3f26641630f670824d169f239c25/src/tasks/farm/particles
+local inspireLobs = {}
+do
+	local active = {}
+	local moving, moveAt = nil, 0
+
+	local function track(effect, data)
+		if effect ~= "Lob" or type(data) ~= "table" or not cfg.gigafarm.inspirelobs then return end
+		if data.Caught then
+			local caught = data.Caught == true and data.ID or data.Caught
+			active[caught] = nil
+			return
+		end
+		local id = data.ID
+		if type(id) ~= "number" and type(id) ~= "string" then return end
+		if data.Bounce then
+			active[id] = nil
+			return
+		end
+		if not data.Start or typeof(data.Goal) ~= "Vector3" then return end
+		if tostring(data.Icon):match("%d+") ~= "2000457501" then return end
+
+		-- StartTime uses the server clock. Only the unspent flight time is available.
+		local serverNow = workspace:GetServerTimeNow()
+		local remaining = (tonumber(data.StartTime) or serverNow) + (tonumber(data.FlightTime) or 2) - serverNow
+		if not (remaining > 0) then return end
+		local lifetime = math.min(remaining, 4)
+		local landing = { Position = data.Goal, zone = getFieldAt(data.Goal), expires = os.clock() + lifetime }
+		if not landing.zone then return end
+		active[id] = landing
+		task.delay(lifetime, function()
+			if active[id] == landing then active[id] = nil end
+		end)
+	end
+
+	local function bind(event)
+		if not event or event.Name ~= "LocalFX" or connections:Get("inspireLobs") then return end
+		if not (event:IsA("RemoteEvent") or event:IsA("UnreliableRemoteEvent")) then return end
+		connections:Cancel("inspireLobReady")
+		connections:Add("inspireLobs", event.OnClientEvent:Connect(track))
+	end
+
+	function inspireLobs.toggle(enabled)
+		if not enabled then
+			connections:Cancel("inspireLobs")
+			connections:Cancel("inspireLobReady")
+			table.clear(active)
+			moving, moveAt = nil, 0
+			return
+		end
+		local events = gameApi.Events
+		bind(events:FindFirstChild("LocalFX"))
+		if not connections:Get("inspireLobs") and not connections:Get("inspireLobReady") then
+			connections:Add("inspireLobReady", events.ChildAdded:Connect(bind))
+		end
+	end
+
+	function inspireLobs.pick(options)
+		if not next(active) or not cfg.gigafarm.inspirelobs or not currentField
+			or state.stop or state.fasttween or giga.waiting then return nil end
+		local root = getRootPart().Position
+		if getFieldAt(root) ~= currentField then return nil end
+		local now, best, closest = os.clock(), nil, math.huge
+		for id, lob in pairs(active) do
+			if now >= lob.expires then
+				active[id] = nil
+				continue
+			end
+			if lob.zone ~= currentField then continue end
+			local goal = lob.Position
+			if options and options.range then
+				local origin = options.origin or root
+				if (goal.X - origin.X)^2 + (goal.Z - origin.Z)^2 > options.range^2 then continue end
+			end
+			local distance = (goal.X - root.X)^2 + (goal.Z - root.Z)^2
+			if distance > closest or (distance == closest and best and best.expires <= lob.expires) then continue end
+			if options and options.avoid and isPathClear(goal, options.avoid) then continue end
+			best, closest = lob, distance
+		end
+		return best
+	end
+
+	-- Only the active farm loop moves the character. A caught or expired Lob releases it immediately.
+	function inspireLobs.step(options)
+		local lob = inspireLobs.pick(options)
+		if not lob then
+			moving = nil
+			return false
+		end
+		local now = os.clock()
+		if lob ~= moving or now >= moveAt then
+			moving, moveAt = lob, now + 0.15
+			getHumanoid():MoveTo(lob.Position)
+		end
+		return true
+	end
+end
+
+local function walkTo(target, timeout, range, watchLobs)
 	if getHumanoid().Health == 0 then
 		error("return", 0)
 	end
@@ -6828,6 +6940,10 @@ local function walkTo(target, timeout, range)
 	end
 
 	while not finished do
+		if watchLobs and inspireLobs.pick() then
+			connections:Cancel("movetofinished")
+			return "lob"
+		end
 		if not (not (os.clock() - now < (timeout or 5)) or not (getHumanoid().Health > 0)) then
 			if range == 0 then
 				RunService.Heartbeat:Wait()
@@ -6857,6 +6973,7 @@ local function walkTo(target, timeout, range)
 		error("return", 0)
 		return
 	end
+	return nil
 end
 
 local useToyAt
@@ -41732,7 +41849,7 @@ do
 									tracked.crabcoconuts[trackedEntry] = nil
 								end
 							end)
-						elseif effectData.Radius ~= 13 or not effectData.Friendly or not effectData.Combo or not cfg.autofarm.farmcombococonuts then
+						elseif effectData.Radius ~= 13 or not effectData.Friendly or not effectData.Combo or not (cfg.autofarm.farmcombococonuts or gigaActive()) then
 							if not (effectData.Radius ~= 13 or not effectData.Friendly) then
 								local coconutEntry = { Name = true, Position = effectData.Pos, Start = os.time() }
 								threadCount += 1
@@ -41745,7 +41862,7 @@ do
 								end)
 							end
 						else
-							local comboCoconutEntry = { Name = true, Position = effectData.Pos, Points = effectData.Points }
+							local comboCoconutEntry = { Name = true, Position = effectData.Pos, Points = effectData.Points, Owner = effectData.Owner or effectData.Player }
 							threadCount += 1
 							tracked.combococonuts[comboCoconutEntry] = true
 
@@ -51383,13 +51500,14 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			return true
 		end
 
-			local function collectToken(token)
+			local function collectToken(token, options)
 				getHumanoid():MoveTo(token.Position)
 				local deadline = os.clock() + 1 + distanceTo(token.Position, true) / getHumanoid().WalkSpeed
 				local now = os.clock()
 
 				while true do
 					glitch.check()
+					if options and inspireLobs.step(options) then return true end
 					if not RunService.Heartbeat:Wait() or not ((token.Name == true or token.Parent) and not (distanceTo(token.Position) > 200)) then
 						return
 					elseif not (not (distanceTo(token.Position, true) < 4) and not (deadline < os.clock()) and not (os.clock() - now > 4)) then
@@ -51427,7 +51545,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 						return cached and token.Icon or token.FrontDecal.Texture
 					end)
 					local id = ok and icon and string.match(tostring(icon), "%d+")
-					if id and wanted[id] then
+					if id and wanted[id] and (not guiding.focus or getFieldAt(token.Position) == currentField) then
 						local dist = distanceTo(token.Position)
 						if dist <= (tonumber(t.range) or 150) and (not best or dist < bestDist) then
 							if not options.avoid or isPathClear(token.Position, options.avoid) then
@@ -51445,11 +51563,15 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 		collectTarget = function(options)
 			local targetKind, targetObject = pickAbsoluteToken(options)
-			if not targetKind then
-				targetKind, targetObject = pickTarget(options)
+			if targetKind then return collectToken(targetObject) end
+			targetKind, targetObject = pickTarget(options)
+			if targetKind ~= "Combo Coconut" and targetKind ~= "Shower" and targetKind ~= "Coconut"
+				and inspireLobs.step(options) then
+				nextMoveTime = nil
+				return true
 			end
 			if targetKind == "Token" then
-				return collectToken(targetObject)
+				return collectToken(targetObject, options)
 			end
 
 			if targetKind == "Shower" then
@@ -51621,16 +51743,24 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				return target
 			end
 
+			local function patternPoint(point)
+				repeat
+					while inspireLobs.step() do
+						glitch.check()
+						if getHumanoid().Health == 0 or not RunService.Heartbeat:Wait() then error("return", 0) end
+					end
+				until walkTo(point, true, 0, true) ~= "lob"
+			end
 			for i, move in ipairs(pattern) do
 				glitch.check()
 				if getHumanoid().Health == 0 then
 					error("return", 0)
 				elseif i ~= 1 then
 					if i > 4 then
-						walkTo(applyMoves(move), true, 0)
+						patternPoint(applyMoves(move))
 					end
 				else
-					walkTo(target, true, 0)
+					patternPoint(target)
 				end
 			end
 		end
@@ -51670,7 +51800,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			else
 				threads:Add("face", function()
 					while RunService.Heartbeat:Wait() do
-						if not cfg.autofarm.enabled or not (not state.stop and not state.stopface) then
+						if gigaActive() or not cfg.autofarm.enabled or not (not state.stop and not state.stopface) then
 							if not state.questgyro and state.gyro then
 								state.gyro:Destroy()
 								state.gyro = nil
@@ -52041,7 +52171,8 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 		end
 
-		local function harvestPlanter(planterData)
+		local function harvestPlanter(planterData, canHarvest)
+			if not canHarvest and guiding.reserved(planterData.name) then return end
 			reportStatus(3)
 			logger.log("Harvesting", planterData.name, "in", planterData.field)
 			setField(planterData.field)
@@ -52065,6 +52196,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 			for i = 1, 2 do
 				if findPlanter(planterData.name) then
+					if canHarvest and not canHarvest() then return end
 					input:pressActivateButton()
 					gameApi:Event("PlanterModelCollect", actorID)
 					local now = os.clock()
@@ -52085,7 +52217,8 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			farmFor({ loot = true }, planterData.name == "The Planter Of Plenty" and 50 or 40, 4)
 		end
 
-		local function plantMonthly(planterName, fieldName, suffix)
+		local function plantMonthly(planterName, fieldName, suffix, canPlant)
+			if not canPlant and guiding.reserved(planterName) then return end
 			local ok = not inventory.time[planterName]
 
 			if not ok then
@@ -52100,6 +52233,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 				goToField()
 				walkTo(position, true)
 
+				if canPlant and not canPlant() then return end
 				if inventory:Use(planterName) then
 					local now = os.clock()
 
@@ -52109,6 +52243,141 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 					return true
 				end
+			end
+		end
+
+		-- Farming for Guiding uses each field's total pollen, including completed badges.
+		do
+			local petal = "Petal Planter"
+			local selected, growing, warning
+			local scanAt, plantAt, harvestAt = 0, 0, 0
+
+			function guiding.enabled()
+				return cfg.autofarm.enabled and cfg.autofarm.farmingforguiding
+			end
+
+			function guiding.reserved(name)
+				return name == petal and guiding.enabled()
+			end
+
+			local function allowed(name)
+				local excluded = cfg.autofarm.guidingexcluded
+				return name and not (excluded and excluded[name]) and availableZone(name) ~= nil
+			end
+
+			function guiding.changed()
+				if not cfg.autofarm.farmingforguiding and not selected then return end
+				guiding.interrupt = true
+				scanAt, warning = 0, nil
+				if not cfg.autofarm.farmingforguiding or not allowed(selected) then
+					selected, growing = nil, nil
+				end
+			end
+
+			local function lowestPollen(preferred)
+				local ok, snapshot = pcall(gameApi.Cache, gameApi)
+				if not ok or not snapshot then return nil, "Waiting for badge data" end
+				local best, minimum, hasFields
+				for name in pairs(availableFields) do
+					if allowed(name) then
+						hasFields = true
+						local key = name:gsub(" Field$", ""):gsub(" Patch$", ""):gsub(" Forest$", "")
+						local valid, badge = pcall(secureCall, gameApi.Badges.GetSetData, key, snapshot)
+						local amount = valid and type(badge) == "table" and tonumber(badge.CurrentAmount)
+						if amount and amount >= 0 and amount < math.huge then
+							-- Keep the current field on ties. Use a stable order for other ties.
+							if not best or amount < minimum or (amount == minimum and best ~= preferred
+								and (name == preferred or name < best)) then
+								best, minimum = name, amount
+							end
+						end
+					end
+				end
+				if best then return best, minimum end
+				return nil, hasFields and "Waiting for badge data" or "All available fields are excluded"
+			end
+
+			function guiding.pick()
+				if not guiding.enabled() then return end
+				local planter = findPlanter(petal)
+				if selected and not allowed(selected) then
+					selected, growing, scanAt = nil, nil, 0
+				end
+				-- Keep an actual planter, never just a placement attempt, as the cycle boundary.
+				if growing and growing ~= planter then
+					growing, scanAt, plantAt = nil, 0, 0
+				end
+				if selected and planter and planter.field == selected then
+					growing = planter
+					return selected
+				end
+				local now = os.clock()
+				if now < scanAt then return selected end
+				local field, info = lowestPollen(selected or (planter and planter.field) or currentFieldName)
+				if guiding.interrupt then error("return", 0) end
+				scanAt = now + (field and 30 * 60 or 5)
+				if not field then
+					if info ~= warning then
+						warning = info
+						ui.Notify("Farming for Guiding", info)
+					end
+					return selected
+				end
+				if field ~= selected then
+					logger.log("Farming for Guiding", field, "badge pollen", info)
+					plantAt = 0
+				end
+				selected, warning = field, nil
+				if planter and planter.field == field then growing = planter end
+				return field
+			end
+
+			local function onField(name)
+				return guiding.enabled() and not guiding.interrupt and selected == name and allowed(name)
+					and currentFieldName == name and getFieldAt(getRootPart().Position) == currentField
+			end
+
+			local function freeSlot(name)
+				if #tracked.planters >= 3 then return false end
+				for _, planter in ipairs(tracked.planters) do
+					if planter.field == name or planter.name == petal then return false end
+				end
+				return true
+			end
+
+			local function fullyGrown(planter)
+				return planter.percent and (tonumber(planter.percent.Value) or 0) >= 1
+			end
+
+			function guiding.tend(name)
+				if not onField(name) then return false end
+				local planter = findPlanter(petal)
+				local now = os.clock()
+				if planter then
+					if planter.field ~= name then return false end
+					growing = planter
+					if now < harvestAt or not fullyGrown(planter) then return false end
+					harvestAt = now + 10
+					harvestPlanter(planter, function()
+						return onField(name) and findPlanter(petal) == planter and fullyGrown(planter)
+					end)
+					if findPlanter(petal) ~= planter then
+						growing, scanAt, plantAt, harvestAt = nil, 0, 0, 0
+						selected = nil
+						return true
+					end
+				elseif now >= plantAt and freeSlot(name) then
+					plantAt = now + 30
+					local ok, items = pcall(inventory.Fetch, inventory)
+					if ok and type(items) == "table" and (tonumber(items[petal]) or 0) > 0 then
+						plantMonthly(petal, name, "Farming for Guiding", function()
+							return onField(name) and freeSlot(name)
+						end)
+						local placed = findPlanter(petal)
+						if placed and placed.field == name then growing = placed end
+					end
+				end
+				return false
 			end
 		end
 
@@ -52223,6 +52492,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 
 		planterRewards = function()
 			local busyPlanters = {}
+			if guiding.reserved("Petal Planter") then busyPlanters["Petal Planter"] = true end
 			local lastcycle = nil
 
 			if not (not cfg.planters.rewards.enabled or cfg.planters.rewards.smoothie) then
@@ -52409,6 +52679,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			if cfg.planters.rewards.enabled then
 				for i = #tracked.planters, 1, -1 do
 					local trackedPlanter = tracked.planters[i]
+					if guiding.reserved(trackedPlanter.name) then continue end
 					local swirledInfo = planterInfo.swirled[trackedPlanter.name]
 					local causticInfo = planterInfo.caustic[trackedPlanter.name]
 
@@ -56314,8 +56585,8 @@ do
 		end
 		local best, bestDistance
 		for name in pairs(availableFields) do
-			local zone = workspace.FlowerZones:FindFirstChild(name)
-			if zone and availableFields[name] then
+			local zone = availableZone(name)
+			if zone then
 				if visible[name] then expires[name] = math.max(expires[name] or 0, now + 5) end
 				if (expires[name] or 0) > now or marked(zone) then
 					local distance = name == held and -2 or zone == standing and -1 or distanceTo(zone.Position, true)
@@ -56341,9 +56612,20 @@ do
 
 	-- Yield only at a safe boundary in Autofarm. Never cancel another task's movement.
 	function glitch.check(expected)
-		if not expected and not cfg.autofarm.farmglitchedfield then return end
+		if gigaActive() then
+			if coroutine.running() == threads:Get("Autofarm") then giga.routeCheck() end
+			return
+		end
+		if not expected and not cfg.autofarm.farmglitchedfield and not guiding.enabled() and not guiding.interrupt then return end
 		local owner = threads:Get("Autofarm")
-		if owner and coroutine.running() == owner and choose() ~= expected then
+		if not owner or coroutine.running() ~= owner or guiding.inPuff then return end
+		if guiding.interrupt then error("return", 0) end
+		if guiding.enabled() and cfg.puffshrooms.enabled and next(tracked.puffshrooms)
+			and os.clock() >= (guiding.nextPuff or 0) then
+			guiding.nextPuff = os.clock() + 0.4
+			if findPuffshroom() then error("return", 0) end
+		end
+		if not guiding.priority and (expected or cfg.autofarm.farmglitchedfield) and choose() ~= expected then
 			error("return", 0)
 		end
 	end
@@ -56400,6 +56682,11 @@ do
 		if choose() ~= name then return true end
 		local now = os.clock()
 		nextPick = now + 0.1
+		if inspireLobs.step() then
+			moveAt = 0
+			if target then started = now end
+			return true
+		end
 		local token = pick(now)
 		if token ~= target then
 			target, started, moveAt = token, now, 0
@@ -56420,6 +56707,434 @@ do
 end
 
 local autofarmLoop
+
+-- GigaFarm shares the movement loop with Autofarm. The server item queue is independent.
+do
+	local counters, passiveIcons = {}, {}
+	local combo, inspire, nextRead, nextStep, nextMove = nil, nil, 0, 0, 0
+	local resetUntil = 0
+	local lastOther, exitPoint, exitTime, lastTarget, targetSince
+	local skipped = setmetatable({}, { __mode = "k" })
+
+	local function passiveKey(name)
+		local id = tostring(name or ""):lower():gsub("[^a-z]", "")
+		if id == "combococonuts" or id == "combococonut" then return "combo" end
+		if id == "inspirecoconuts" or id == "inspirecoconut" then return "inspire" end
+		return nil
+	end
+
+	-- These are personal ability counters. The falling disk's xN is a different number.
+	local function onAbilities(changes)
+		if type(changes) ~= "table" then return end
+		for name, update in pairs(changes) do
+			local key = passiveKey(name)
+			if key and type(update) == "table" then
+				if update.Action == "Use" or update.Action == "Remove" then
+					counters[key] = 0
+				elseif update.Action == "Update" and type(update.Values) == "table" then
+					counters[key] = tonumber(update.Values[1])
+				end
+				if key == "combo" and counters.combo ~= nil then resetUntil = 0 end
+				nextRead = 0
+			end
+		end
+	end
+
+	local function readCounters()
+		local grid = state.passivesgrid
+		local known, tiles = {}, {}
+		if grid and grid.Parent then
+			for _, tile in ipairs(grid:GetChildren()) do
+				local bg = tile:FindFirstChild("BG")
+				local icon = bg and bg:FindFirstChild("Icon")
+				if not icon or not tile.Visible then continue end
+				local label = bg:FindFirstChild("Text")
+				local value = label and tonumber((label.Text:gsub("<.->", ""):match("%d+")))
+				local key = passiveKey(tile.Name) or passiveKey(tile:GetAttribute("AbilityName"))
+					or passiveKey(tile:GetAttribute("Ability")) or passiveKey(icon.Name)
+				local image = icon.Image
+				if key and image ~= "" then passiveIcons[key] = image end
+				if not key and image ~= "" then
+					if image == passiveIcons.combo then key = "combo" end
+					if image == passiveIcons.inspire then key = "inspire" end
+				end
+				if key then known[key] = value end
+				table.insert(tiles, { xy = tile.AbsolutePosition, value = value })
+			end
+		end
+
+		-- Unnamed icons use the visible order from the player's passive bar.
+		table.sort(tiles, function(a, b)
+			if a.xy.Y ~= b.xy.Y then return a.xy.Y < b.xy.Y end
+			return a.xy.X < b.xy.X
+		end)
+		local function value(key, slot, limit)
+			local count = counters[key] or known[key]
+			if not count and tiles[slot] then count = tiles[slot].value end
+			if count and count >= 0 and count <= limit then return count end
+			return nil
+		end
+		combo = value("combo", cfg.gigafarm.comboslot, 40)
+		inspire = value("inspire", cfg.gigafarm.inspireslot, 5)
+		if os.clock() < resetUntil and combo and combo >= 35 then combo = 0 end
+	end
+
+	local function status(text)
+		if giga.status and giga.status.Text ~= text then giga.status.Text = text end
+		if giga.meters then
+			local value = "Combo " .. (combo or "?") .. "/40    Inspire " .. (inspire or "?") .. "/5"
+			if giga.meters.Text ~= value then giga.meters.Text = value end
+		end
+	end
+
+	local function comboPoints(value)
+		if type(value) == "number" then return value end
+		local text = tostring(value or ""):gsub("<.->", "")
+		local digits = text:match("[xX]%s*(%d+)") or text:match("×%s*(%d+)") or text:match("%d+")
+		return tonumber(digits)
+	end
+	local function pointsAndOwner(disk)
+		if disk.Name == true then
+			return comboPoints(disk.Points), disk.Owner or disk.Player
+		end
+		local attachment = disk:FindFirstChild("GuiAttach")
+		local gui = attachment and attachment:FindFirstChild("Gui")
+		local text = gui and gui:FindFirstChild("TextLabel")
+		local owner = disk:GetAttribute("OwnerUserId") or disk:GetAttribute("Owner") or disk:GetAttribute("OwnerId")
+		local tag = disk:FindFirstChild("Owner")
+		if not owner and tag and tag:IsA("ValueBase") then owner = tag.Value end
+		return text and comboPoints(text.Text), owner
+	end
+
+	local function mine(owner)
+		return owner ~= nil and (owner == localPlayer or owner == localPlayer.Name
+			or tostring(owner) == tostring(localPlayer.UserId))
+	end
+
+	local function onField(item)
+		return (item.Name == true or item.Parent) and item.Position and getFieldAt(item.Position) == currentField
+	end
+
+	-- On the main field the catcher takes every combo. Elsewhere it leaves these to other players.
+	local passCombo = { [2] = true, [3] = true, [13] = true, [14] = true }
+	local passAreas = {}
+	local sidestepping = false
+
+	local function scanPassAreas()
+		table.clear(passAreas)
+		if not cfg.gigafarm.maincatcher or currentFieldName == cfg.gigafarm.mainfield then return end
+		for disk in pairs(tracked.combococonuts) do
+			if onField(disk) then
+				local points = pointsAndOwner(disk)
+				-- Give partially loaded labels time to show the multiplier before committing.
+				if points == nil or passCombo[points] then
+					local radius = disk.Name == true and (tonumber(disk.Radius) or 13) or disk.Size.X * 0.5
+					table.insert(passAreas, { center = disk.Position, radius = math.max(13, radius) + 2, points = points })
+				end
+			end
+		end
+	end
+
+	-- A token on the far side of a skipped coconut must not draw us through its circle.
+	local function passAreaOnPath(goal, start)
+		if #passAreas == 0 then return nil end
+		local origin = start or getRootPart().Position
+		local dx, dz = goal.X - origin.X, goal.Z - origin.Z
+		local length2 = dx * dx + dz * dz
+		for _, area in ipairs(passAreas) do
+			local x, z = area.center.X - origin.X, area.center.Z - origin.Z
+			local t = length2 > 0 and math.clamp((x * dx + z * dz) / length2, 0, 1) or 0
+			if (x - t * dx)^2 + (z - t * dz)^2 < area.radius^2 then return area end
+		end
+		return nil
+	end
+
+	local function clearSpot(root, area)
+		local best, shortest = nil, math.huge
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Include
+		params.FilterDescendantsInstances = { workspace.Map, workspace.Gates, workspace.Decorations }
+		params.RespectCanCollide = true
+		local center = area.center
+		local start = math.atan2(root.Z - center.Z, root.X - center.X)
+		for i = 0, 15 do
+			local angle = start + i * math.pi / 8
+			local radius = area.radius + 2
+			local p = Vector3.new(center.X + math.cos(angle) * radius, root.Y, center.Z + math.sin(angle) * radius)
+			local cost = (p.X - root.X)^2 + (p.Z - root.Z)^2
+			if cost >= shortest or passAreaOnPath(p, p) or getFieldAt(p) ~= currentField then continue end
+			if workspace:Raycast(root, p - root, params) then continue end
+			best, shortest = p, cost
+			if i == 0 then break end
+		end
+		return best
+	end
+
+	local function avoidPassedCombo(now)
+		if #passAreas == 0 and not sidestepping then return false end
+		local root = getRootPart().Position
+		local area = passAreaOnPath(root, root)
+		if not area then
+			if sidestepping then
+				getHumanoid():MoveTo(root)
+				sidestepping, nextMove = false, 0
+			end
+			return false
+		end
+		if not sidestepping or now >= nextMove then
+			getHumanoid():MoveTo(clearSpot(root, area) or root)
+			sidestepping, lastTarget, nextMove = true, nil, now + 0.15
+		end
+		status(area.points and "Skipping Combo x" .. area.points or "Checking Combo count")
+		return true
+	end
+
+	local function coconuts()
+		scanPassAreas()
+		local first, nearest, other, firstDist, nearestDist
+		for disk in pairs(tracked.combococonuts) do
+			if onField(disk) and not passAreaOnPath(disk.Position) then
+				local points, owner = pointsAndOwner(disk)
+				local distance = distanceTo(disk.Position, true)
+				-- Only the spawning player sees x0. It must be caught before a shared chain exists.
+				if points == 0 and (not owner or mine(owner)) then
+					if not firstDist or distance < firstDist then first, firstDist = disk, distance end
+				elseif points and points > 0 and not mine(owner) then
+					other = true
+				end
+				if not nearestDist or distance < nearestDist then nearest, nearestDist = disk, distance end
+			end
+		end
+		return first, nearest, other
+	end
+
+	local function nearestItem(list, token)
+		local best, bestDist
+		for obj in pairs(list) do
+			if (skipped[obj] or 0) > os.clock() then continue end
+			if not (obj.Name == true or obj.Parent) or not obj.Position then continue end
+			local d = distanceTo(obj.Position, true)
+			if token and d <= 3 and obj.Name == true and getFieldAt(obj.Position) == currentField then
+				skipped[obj] = math.huge
+			elseif (not token or d > 3) and (not bestDist or d < bestDist) and getFieldAt(obj.Position) == currentField and not passAreaOnPath(obj.Position) then
+				best, bestDist = obj, d
+			end
+		end
+		return best
+	end
+
+	local function assess(now)
+		local first, nearest, other = coconuts()
+		if now >= nextRead or (other and not lastOther) then
+			nextRead = now + 1.5
+			readCounters()
+		end
+		if first then
+			-- The x0 disk can arrive before the UI resets from 35+ to 0.
+			if combo and combo >= 35 then
+				counters.combo, combo = nil, 0
+			end
+			resetUntil = now + 3
+			giga.waiting, lastOther = false, nil
+		elseif cfg.gigafarm.maincatcher then
+			giga.waiting, lastOther = false, nil
+		else
+			if other then lastOther = now end
+			if combo == 0 then
+				giga.waiting = false
+			elseif giga.waiting then
+				-- Allow a brief gap between two consecutive landing disks.
+				if not lastOther or now - lastOther >= 1 then giga.waiting = false end
+			elseif other and combo and combo >= 35 and inspire == 4 then
+				giga.waiting = true
+			end
+			if lastOther and now - lastOther >= 1 then lastOther = nil end
+		end
+		return first or nearest, first
+	end
+
+	-- Prefer walkable Atlas waypoints just outside the field, away from neighboring fields.
+	local function findExit(zone, root, previous)
+		local closest, cost
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Include
+		params.FilterDescendantsInstances = { workspace.Map, workspace.Gates, workspace.Decorations }
+		params.RespectCanCollide = true
+		local function consider(p)
+			if p == previous or math.abs(p.Y - root.Y) > 8 then return end
+			local delta = p - root
+			local d = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+			if cost and d >= cost then return end
+			local q = zone.CFrame:PointToObjectSpace(p)
+			if math.abs(q.X) < zone.Size.X / 2 + 4 and math.abs(q.Z) < zone.Size.Z / 2 + 4 then return end
+			if getFieldAt(p) then return end
+			local offset = Vector3.new(p.X - root.X, 0, p.Z - root.Z)
+			if not workspace:Raycast(root, offset, params) then closest, cost = p, d end
+		end
+		local p = zone.CFrame:PointToObjectSpace(root)
+		local x, z = zone.Size.X / 2, zone.Size.Z / 2
+		for _, side in ipairs({ -1, 1 }) do
+			for _, edge in ipairs({
+				Vector3.new(side * (x + 7), 0, math.clamp(p.Z, -z, z)),
+				Vector3.new(math.clamp(p.X, -x, x), 0, side * (z + 7)),
+			}) do
+				local point = zone.CFrame:PointToWorldSpace(edge)
+				local hit = workspace:Raycast(point + Vector3.new(0, 8, 0), Vector3.new(0, -17, 0), params)
+				if hit and hit.Normal.Y > 0.7 then consider(hit.Position + Vector3.new(0, 3, 0)) end
+			end
+		end
+		if not closest then
+			for _, node in pairs(pathNodes or {}) do consider(node) end
+		end
+		return closest
+	end
+
+	local function holdOutside(now)
+		local root = getRootPart().Position
+		if getFieldAt(root) ~= currentField then
+			if exitPoint or lastTarget then getHumanoid():MoveTo(root) end
+			exitPoint, lastTarget = nil, nil
+			status("Waiting outside for Combo")
+			return
+		end
+		if now < nextMove then return end
+		if not exitPoint or now >= exitTime then
+			exitPoint = findExit(currentField, root, exitPoint)
+			exitTime = now + 3
+		end
+		status(exitPoint and "Leaving for Combo" or "Looking for a clear exit")
+		getHumanoid():MoveTo(exitPoint or root)
+		nextMove = now + (exitPoint and 0.35 or 1)
+	end
+
+	-- Do not let other farming modes redirect a trip to this field.
+	function giga.routeCheck()
+		local now = os.clock()
+		if now < nextStep or not currentField then return end
+		nextStep = now + (cfg.gigafarm.maincatcher and 0.05 or 0.2)
+		local coconut = assess(now)
+		local entered = cfg.gigafarm.maincatcher and (coconut or #passAreas > 0)
+			and getFieldAt(getRootPart().Position) == currentField
+		if giga.waiting or entered then
+			nextStep, nextMove = 0, 0
+			stopMovement()
+			state.stopface = nil
+			error("return", 0)
+		end
+	end
+
+	function giga.step()
+		local now = os.clock()
+		if now < nextStep then return end
+		nextStep = now + (cfg.gigafarm.maincatcher and 0.05 or 0.12)
+		local field = cfg.gigafarm.field
+		if not availableZone(field) then
+			status("Choose an available field")
+			return
+		end
+		setField(field)
+		local wasWaiting = giga.waiting
+		local coconut, first = assess(now)
+		if giga.waiting then
+			holdOutside(now)
+			return
+		end
+		if exitPoint then
+			getHumanoid():MoveTo(getRootPart().Position)
+			exitPoint, nextMove = nil, 0
+		end
+		if getFieldAt(getRootPart().Position) ~= currentField then
+			if first and (wasWaiting or lastTarget == first) and distanceTo(first.Position, true) < 100 then
+				status("Catching own x0")
+				lastTarget = first
+				getHumanoid():MoveTo(first.Position)
+				return
+			end
+			status("Returning to " .. field)
+			goToField()
+			nextStep, nextMove = 0, 0
+			return
+		end
+
+		if avoidPassedCombo(now) then return end
+		local shower = not coconut and nearestItem(tracked.showers)
+		local lob = not coconut and not shower and inspireLobs.pick()
+		if lob and passAreaOnPath(lob.Position) then lob = nil end
+		local target = coconut or shower or lob or nearestItem(tracked.tokenlink, true) or nearestItem(tracked.tokens, true)
+		if target ~= lastTarget then
+			if not target and lastTarget then getHumanoid():MoveTo(getRootPart().Position) end
+			lastTarget, targetSince, nextMove = target, now, 0
+		elseif target and not coconut and not shower and not lob and now - targetSince > 3 then
+			skipped[target] = now + 2
+			lastTarget = nil
+			return
+		end
+		if cfg.gigafarm.maincatcher and coconut then
+			local points = pointsAndOwner(coconut)
+			status(points and "Main catcher x" .. points or "Catching Combo Coconut")
+		elseif not target and passAreas[1] then
+			local points = passAreas[1].points
+			status(points and "Skipping Combo x" .. points or "Checking Combo count")
+		else
+			status(coconut and "Catching Combo Coconut" or shower and "Catching Star Shower" or lob and "Catching Inspire Lob" or "Tokens in " .. field)
+		end
+		if target and now >= nextMove then
+			local p = target.Position
+			getHumanoid():MoveTo(Vector3.new(p.X, getRootPart().Position.Y, p.Z))
+			nextMove = now + (coconut and cfg.gigafarm.maincatcher and 0.1 or 0.25)
+		end
+	end
+
+	function giga.restart()
+		if threads:Get("Autofarm") then
+			threads:Cancel("Autofarm")
+			connections:Cancel("movetofinished")
+			stopMovement()
+		end
+		giga.waiting, lastOther, exitPoint, lastTarget = false, nil, nil, nil
+		nextRead, nextStep, nextMove, nextMoveTime = 0, 0, 0, nil
+		table.clear(skipped)
+		table.clear(passAreas)
+		sidestepping = false
+		if gigaActive() then
+			if not connections:Get("gigaPassives") then
+				local event = gameApi.Events and gameApi.Events:FindFirstChild("PlayerAbilityEvent")
+				if event and (event:IsA("RemoteEvent") or event:IsA("UnreliableRemoteEvent")) then
+					connections:Add("gigaPassives", event.OnClientEvent:Connect(onAbilities))
+				end
+			end
+			local collectibles = workspace:FindFirstChild("Collectibles")
+			if collectibles then
+				for _, token in ipairs(collectibles:GetChildren()) do
+					local decal = token:FindFirstChild("FrontDecal")
+					if decal and token:IsA("BasePart") then
+						local list = decal.Texture == "rbxassetid://1629547638" and tracked.tokenlink or tracked.tokens
+						list[token] = true
+					end
+				end
+			end
+			-- Include effects that were already in flight when the switch was pressed.
+			for _, disk in ipairs(workspace.Particles:GetChildren()) do
+				if disk.Name ~= "WarningDisk" then continue end
+				if disk.Size.X < 10 then
+					tracked.showers[disk] = os.time()
+				elseif disk.Size.X > 20 and disk.Size.X <= 38 and disk:FindFirstChild("GuiAttach") then
+					tracked.combococonuts[disk] = true
+				end
+			end
+			status(cfg.gigafarm.maincatcher and "Starting main catcher" or "Starting field farm")
+		else
+			connections:Cancel("gigaPassives")
+			resetUntil = 0
+			table.clear(counters)
+			combo, inspire = nil, nil
+			status("Field farm off")
+		end
+		if not state.stop and (gigaActive() or cfg.autofarm.enabled) then
+			threads:Add("Autofarm", autofarmLoop)
+		end
+	end
+end
 
 do
 	local stickBugChallenge
@@ -63406,7 +64121,7 @@ do
 		end,
 	}
 
-	local function v134()
+	local function otherFarmTasks()
 		if cfg.beesmas.roboparty then
 			doRoboParty()
 		end
@@ -63457,7 +64172,7 @@ do
 			pickBoostedField(nil, true)
 		end
 
-		if cfg.puffshrooms.enabled then
+		if cfg.puffshrooms.enabled and not guiding.enabled() then
 			farmPuffshroom()
 		end
 
@@ -63508,11 +64223,16 @@ do
 				end
 			end
 		end
+	end
+
+	local function v134(priorityField)
+		if not priorityField then otherFarmTasks() end
+		local autofarm, toys = cfg.autofarm, cfg.toys
 
 		if not cfg.convert.convertHoney and not cfg.convert.convertHiveBalloon or not shouldConvert(true) then
 			reportStatus(1)
 
-			if not (not cfg.combat.snail or not (state.bees >= 15)) then
+			if not priorityField and not (not cfg.combat.snail or not (state.bees >= 15)) then
 				killStumpSnail()
 			end
 
@@ -63522,10 +64242,14 @@ do
 				end
 			end
 
-			setField(autofarm.field1)
+			local guidingField = priorityField or guiding.pick()
+			if guiding.enabled() and not guidingField then return end
+			setField(guidingField or autofarm.field1)
 			local options = { blooms = autofarm.farmblooms }
 
-			if not cfg.misc.follow or cfg.misc.follow == "None" then
+			if priorityField then
+				options.skipoverlap = true
+			elseif not cfg.misc.follow or cfg.misc.follow == "None" then
 				if cfg.misc.farmmultiplefields then
 					local v136 = nil
 
@@ -63536,7 +64260,7 @@ do
 					local field1start = state.field1start
 
 					if os.clock() - field1start < autofarm.fieldinterval * 60 then
-						setField(autofarm.field1)
+						setField(guidingField or autofarm.field1)
 						v136 = true
 					end
 
@@ -63564,7 +64288,7 @@ do
 							state.field1start = os.clock()
 							state.field2start = nil
 							state.field3start = nil
-							setField(autofarm.field1)
+							setField(guidingField or autofarm.field1)
 						else
 							setField(autofarm.field3)
 						end
@@ -63768,7 +64492,7 @@ do
 				end
 			end
 
-			if not (not autofarm.farmcombococonuts or not autofarm.combofield) then
+			if not priorityField and not (not autofarm.farmcombococonuts or not autofarm.combofield) then
 				for k in pairs(tracked.combococonuts) do
 					if (k.Name == true and k.Points or tonumber(string.match(k.GuiAttach.Gui.TextLabel.Text, "%d+")) or 0) > 0 then
 						state.combococonut = os.clock()
@@ -63814,19 +64538,21 @@ do
 				end
 			end
 
-			if currentFieldName == "Stump Field" then
+			if not priorityField and currentFieldName == "Stump Field" then
 				killStumpSnail(true)
 			end
 
+			guiding.focus = guidingField and currentFieldName == guidingField
 			reportStatus(1, currentFieldName)
 			goToField()
+			if guiding.focus and guiding.tend(guidingField) then return end
 
 			if currentFieldName ~= "Mountain Top Field" or not tracked.mondo then
 				if cfg.combat.avoidmobs then
 					getAggroMobs()
 				end
 
-				if cfg.combat.killAphid then
+				if not priorityField and cfg.combat.killAphid then
 					for k in pairs(tracked.aphids) do
 						local now = os.clock()
 						local HumanoidRootPart = k:FindFirstChild("HumanoidRootPart")
@@ -63957,12 +64683,32 @@ do
 					state.stopfasttween = nil
 				end
 
+				guiding.interrupt, guiding.priority, guiding.focus, guiding.inPuff = nil, nil, nil, nil
 				local n, O = pcall(function()
+					if gigaActive() then
+						giga.step()
+						return
+					end
 					if cfg.rbc.enabled then
 						rbcAmuletCheck()
 					end
 
 					closePopups()
+					if guiding.enabled() then
+						if cfg.puffshrooms.enabled and next(tracked.puffshrooms) then
+							guiding.inPuff = true
+							farmPuffshroom()
+							guiding.inPuff = nil
+						end
+						if cfg.autofarm.guidingpriority then
+							local name = guiding.pick()
+							if name then
+								guiding.priority = true
+								v134(name)
+								return
+							end
+						end
+					end
 					if glitch.step() then return end
 					v127()
 					if glitch.step() then return end
@@ -64061,7 +64807,7 @@ threads:Add("antistuck", function()
 	local position2 = nil
 
 	while task.wait(60) do
-		if not cfg.autofarm.enabled or not (not state.stop and not not (distanceTo(localPlayer.SpawnPos.Value.Position, true) > 9) and not getFieldAt(getRootPart().Position) and (not cfg.combat.killcrab or not not (distanceTo(Vector3.new(-258, 106, 483)) > 30)) and (not cfg.combat.killcommando or not not (distanceTo(Vector3.new(530, 68, 160)) > 50)) and (not cfg.toys.windshrine and not cfg.combat.donatevials and not cfg.autoquest.windshrine or not not (distanceTo(workspace.NPCs["Wind Shrine"].Platform.Position) > 15)) and (not cfg.toys.enabled or not gameGui.MinigameLayer.Visible) and (not cfg.combat.commandohelp or not not (distanceTo(Vector3.new(470, 49, 165)) > 15))) then
+		if giga.waiting or not (cfg.autofarm.enabled or gigaActive()) or not (not state.stop and not not (distanceTo(localPlayer.SpawnPos.Value.Position, true) > 9) and not getFieldAt(getRootPart().Position) and (not cfg.combat.killcrab or not not (distanceTo(Vector3.new(-258, 106, 483)) > 30)) and (not cfg.combat.killcommando or not not (distanceTo(Vector3.new(530, 68, 160)) > 50)) and (not cfg.toys.windshrine and not cfg.combat.donatevials and not cfg.autoquest.windshrine or not not (distanceTo(workspace.NPCs["Wind Shrine"].Platform.Position) > 15)) and (not cfg.toys.enabled or not gameGui.MinigameLayer.Visible) and (not cfg.combat.commandohelp or not not (distanceTo(Vector3.new(470, 49, 165)) > 15))) then
 			position2 = nil
 		elseif not position2 or not (distanceTo(position2) < 8) then
 			position2 = getRootPart().Position
@@ -64074,7 +64820,7 @@ threads:Add("antistuck", function()
 				threads:Cancel("Autofarm")
 				stopMovement()
 
-				if not state.stop and not (not cfg.autofarm.enabled or threads:Get("Autofarm")) then
+				if not state.stop and not (not (cfg.autofarm.enabled or gigaActive()) or threads:Get("Autofarm")) then
 					threads:Add("Autofarm", autofarmLoop)
 				end
 			end
@@ -64114,7 +64860,7 @@ do
 					return
 				end
 
-				if not (not cfg.autofarm.enabled or threads:Get("Autofarm")) then
+				if not (not (cfg.autofarm.enabled or gigaActive()) or threads:Get("Autofarm")) then
 					threads:Add("Autofarm", autofarmLoop)
 				end
 			end
@@ -64135,7 +64881,7 @@ if not isfolder("atlas") then
 	makefolder("atlas")
 end
 
-cfg.gigafarm = { server = "" }
+
 cfg.tokens = { absolute = false, coconut = true, tropical = true, range = 150, coconutId = "1952681863", tropicalId = "3835877932" }
 
 writefile("atlas/default.json", HttpService:JSONEncode(cfg))
@@ -64250,6 +64996,51 @@ do
 				return
 			end
 			updateAvailableFields()
+
+			do
+				local gigaSettings = cfg.gigafarm
+				if not availableFields[gigaSettings.mainfield] then gigaSettings.mainfield = "None" end
+				if not availableFields[gigaSettings.field] then
+					if gigaActive() and gigaSettings.field ~= "" then
+						gigaSettings.fieldfarm, gigaSettings.maincatcher = false, false
+						ui.Notify("GigaFarm", "Choose an available field")
+					end
+					gigaSettings.field = availableFields[cfg.autofarm.field1] and cfg.autofarm.field1 or "Dandelion Field"
+				end
+				local farm = controls.gigafarm.AddFolder("Field Farm")
+				local fieldSelect = farm.AddDropdown("Field", availableFields, true, function(name, previous)
+					if gigaActive() and name ~= previous then giga.restart() end
+				end, "gigafarm", "field", { Field = true })
+				giga.status = farm.AddLabel("Field farm off")
+				giga.meters = farm.AddLabel("Combo ?/40    Inspire ?/5")
+				farm.AddSwitch("Farm Selected Field", function()
+					if not gigaSettings.maincatcher then giga.restart() end
+				end, "gigafarm", "fieldfarm", {
+					Tooltip = "Prioritize this field over other tasks.\nWait outside for another combo at 35+/40 and 4/5.",
+				})
+				local catcher = farm.AddSwitch("Main Combo Catcher", giga.restart, "gigafarm", "maincatcher", {
+					Tooltip = "Catch all combos on Main Field.\nSkip x2, x3, x13 and x14 elsewhere.\nNo passive wait.",
+				})
+				farm.AddDropdown("Main Field", availableFields, true, nil, "gigafarm", "mainfield", { Field = true, Start = "None", Width = 250 })
+				local function sendCatcher(name)
+					if not availableZone(name) then
+						ui.Notify("Main Combo Catcher", name .. " is unavailable")
+						return
+					end
+					fieldSelect.Set(name)
+					if not gigaSettings.maincatcher then catcher.Set(true) end
+				end
+				farm.AddButton("Go to Coconut Field", function() sendCatcher("Coconut Field") end)
+				farm.AddButton("Go to Pepper Patch", function() sendCatcher("Pepper Patch") end)
+				farm.AddSwitch("Farm Inspire Lobs", inspireLobs.toggle, "gigafarm", "inspirelobs", {
+					Tooltip = "Catch Inspire Lobs in all farming modes.\nWorks even with Farm Selected Field off.",
+				})
+				farm.Toggle(true)
+				local slots = controls.gigafarm.AddFolder("Passive Slots", true)
+				slots.AddLabel("Fallback positions from the left")
+				slots.AddSlider("Combo Coconuts", nil, 1, 20, "gigafarm", "comboslot", { Left = true })
+				slots.AddSlider("Inspire Coconuts", nil, 1, 20, "gigafarm", "inspireslot", { Left = true })
+			end
 
 do
 	local me = string.lower(localPlayer.Name)
@@ -64498,11 +65289,19 @@ end
 				Farming.AddSwitch("Autofarm", function(n)
 					if n and not state.stop and not threads:Get("Autofarm") then
 						threads:Add("Autofarm", autofarmLoop)
-					elseif not n and threads:Get("Autofarm") then
+					elseif not n and not gigaActive() and threads:Get("Autofarm") then
 						threads:Cancel("Autofarm")
 						stopMovement()
 					end
 				end, "autofarm", "enabled")
+
+				Farming.AddSwitch("Farming for Guiding", guiding.changed, "autofarm", "farmingforguiding", {
+					Tooltip = "Farm the field with the least badge pollen. Grow a Petal Planter when available and compare fields again after harvest.",
+				})
+				Farming.AddDropdown("Excluded Guiding Fields", availableFields, true, guiding.changed, "autofarm", "guidingexcluded", { Field = true, Multiple = true })
+				Farming.AddSwitch("Guiding Priority", guiding.changed, "autofarm", "guidingpriority", {
+					Tooltip = "Only enabled Puffshrooms take precedence. Turn off to use the Guiding field as your normal first field.",
+				})
 
 				controls["Auto Sprinkler"] = Farming.AddSwitch("Auto Sprinkler", function(n)
 					if n and not connections:Get("sprinklers") then
@@ -64527,7 +65326,7 @@ end
 					if n and not threads:Get("autodig") then
 						threads:Add("autodig", function()
 							while RunService.Heartbeat:Wait() do
-								if not state.stop and not state.stopdig then
+								if not gigaActive() and not state.stop and not state.stopdig then
 									secureCall(gameApi.LocalCollect)
 									task.wait(0.1)
 								end
