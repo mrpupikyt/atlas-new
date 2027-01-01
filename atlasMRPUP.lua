@@ -258,6 +258,11 @@ local cfg = {
 		particles = false,
 		shadows = false,
 		postfx = false,
+		maximum = false,
+		maptextures = false,
+		scenery = false,
+		maplights = false,
+		fieldfx = false,
 		precise = false,
 		dupedtokens = false,
 		stations = false,
@@ -738,12 +743,19 @@ local state = {
 	start = os.clock(),
 }
 
-local function getRootPart()
-	return localPlayer.Character:WaitForChild("HumanoidRootPart")
-end
-
-local function getHumanoid()
-	return localPlayer.Character:WaitForChild("Humanoid")
+local getRootPart, getHumanoid
+do
+	local root, humanoid
+	getRootPart = function()
+		local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+		if not root or root.Parent ~= character then root = character:WaitForChild("HumanoidRootPart") end
+		return root
+	end
+	getHumanoid = function()
+		local character = localPlayer.Character or localPlayer.CharacterAdded:Wait()
+		if not humanoid or humanoid.Parent ~= character then humanoid = character:WaitForChild("Humanoid") end
+		return humanoid
+	end
 end
 
 local threadCount = 0
@@ -1314,14 +1326,9 @@ end
 
 local function distanceTo(target, flat)
 	local position = getRootPart().Position
-	local vector = flat
-
-	if vector then
-		local z = target.Z
-		vector = Vector3.new(target.X, getRootPart().Position.Y, z)
-	end
-
-	return (position - (vector or target)).magnitude
+	if not flat then return (position - target).Magnitude end
+	local x, z = target.X - position.X, target.Z - position.Z
+	return math.sqrt(x * x + z * z)
 end
 
 local function findMatch(list, text, byKey)
@@ -5014,15 +5021,21 @@ do
 		end
 	end
 
-	getFieldAt = function(point)
-		local raycastParams = RaycastParams.new()
-		raycastParams.FilterDescendantsInstances = { workspace.FlowerZones }
-		raycastParams.FilterType = Enum.RaycastFilterType.Include
-		local hit = workspace:Raycast(point - Vector3.new(0, 35, 0), Vector3.new(0, 50, 0), raycastParams)
-		if not hit or hit.Instance.Parent.Name ~= "FlowerZones" then
-			return
+	do
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Include
+		local offset, direction = Vector3.new(0, 35, 0), Vector3.new(0, 50, 0)
+		local zones
+		getFieldAt = function(point)
+			if not zones or zones.Parent ~= workspace then
+				zones = workspace:FindFirstChild("FlowerZones")
+				if not zones then return nil end
+				params.FilterDescendantsInstances = { zones }
+			end
+			local hit = workspace:Raycast(point - offset, direction, params)
+			if hit and hit.Instance.Parent == zones then return hit.Instance end
+			return nil
 		end
-		return hit.Instance
 	end
 
 	isPathClear = function(target, avoid, v71, v72, v73)
@@ -45193,6 +45206,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			else
 				threads:Add("overlap", function()
 					while task.wait(1) do
+						if gigaActive() then continue end
 						local items = {}
 
 						if cfg.autofarm.farmballoons2 then
@@ -56746,6 +56760,13 @@ do
 	end
 
 	local function readCounters()
+		-- An event value already takes precedence over the icon fallback.
+		if counters.combo and counters.combo >= 0 and counters.combo <= 40
+			and counters.inspire and counters.inspire >= 0 and counters.inspire <= 5 then
+			combo, inspire = counters.combo, counters.inspire
+			if os.clock() < resetUntil and combo >= 35 then combo = 0 end
+			return
+		end
 		local grid = state.passivesgrid
 		local known, tiles = {}, {}
 		if grid and grid.Parent then
@@ -56816,28 +56837,55 @@ do
 			or tostring(owner) == tostring(localPlayer.UserId))
 	end
 
-	local function onField(item)
-		return (item.Name == true or item.Parent) and item.Position and getFieldAt(item.Position) == currentField
+	-- Only stationary item positions are cached. Moving targets and all live counters
+	-- are sampled on the same schedule as before.
+	local locations = setmetatable({}, { __mode = "k" })
+	local function onField(item, point, now)
+		local entry = locations[item]
+		if not entry then
+			entry = {}
+			locations[item] = entry
+		end
+		if entry.point ~= point or entry.field ~= currentField or now >= entry.untilTime then
+			entry.hit = getFieldAt(point) == currentField
+			entry.point, entry.field, entry.untilTime = point, currentField, now + 0.75
+		end
+		return entry.hit
 	end
 
-	-- On the main field the catcher takes every combo. Elsewhere it leaves these to other players.
 	local passCombo = { [2] = true, [3] = true, [13] = true, [14] = true }
-	local passAreas = {}
+	local passAreas, candidates, scores = {}, {}, {}
 	local sidestepping = false
 
-	local function scanPassAreas()
+	-- Collect every skipped circle before choosing a path. Read each disk label once,
+	-- including when a live label changes from x0 to x1 on the same disk.
+	local function scanCoconuts(now)
 		table.clear(passAreas)
-		if not cfg.gigafarm.maincatcher or currentFieldName == cfg.gigafarm.mainfield then return end
+		table.clear(candidates)
+		table.clear(scores)
+		local main = cfg.gigafarm.maincatcher
+		local skip = main and currentFieldName ~= cfg.gigafarm.mainfield
+		local other = false
 		for disk in pairs(tracked.combococonuts) do
-			if onField(disk) then
-				local points = pointsAndOwner(disk)
-				-- Give partially loaded labels time to show the multiplier before committing.
-				if points == nil or passCombo[points] then
-					local radius = disk.Name == true and (tonumber(disk.Radius) or 13) or disk.Size.X * 0.5
-					table.insert(passAreas, { center = disk.Position, radius = math.max(13, radius) + 2, points = points })
-				end
+			if not (disk.Name == true or disk.Parent) then continue end
+			local p = disk.Position
+			if not p or not onField(disk, p, now) then continue end
+			local points, owner = pointsAndOwner(disk)
+			if skip and (points == nil or passCombo[points]) then
+				local radius = disk.Name == true and (tonumber(disk.Radius) or 13) or disk.Size.X * 0.5
+				table.insert(passAreas, { center = p, radius = math.max(13, radius) + 2, points = points })
+				continue
 			end
+			local ownStart = points == 0 and (not owner or mine(owner))
+			if not main and not ownStart then
+				if points and points > 0 and not mine(owner) then other = true end
+				continue
+			end
+			-- A missing owner is expected for a private x0. Never give a foreign x0 that priority.
+			candidates[disk] = ownStart
+			scores[disk] = points
 		end
+		return other
 	end
 
 	-- A token on the far side of a skipped coconut must not draw us through its circle.
@@ -56875,9 +56923,8 @@ do
 		return best
 	end
 
-	local function avoidPassedCombo(now)
+	local function avoidPassedCombo(now, root)
 		if #passAreas == 0 and not sidestepping then return false end
-		local root = getRootPart().Position
 		local area = passAreaOnPath(root, root)
 		if not area then
 			if sidestepping then
@@ -56894,45 +56941,55 @@ do
 		return true
 	end
 
-	local function coconuts()
-		scanPassAreas()
-		local first, nearest, other, firstDist, nearestDist
-		for disk in pairs(tracked.combococonuts) do
-			if onField(disk) and not passAreaOnPath(disk.Position) then
-				local points, owner = pointsAndOwner(disk)
-				-- Alts still need to detect other chains for the 35/40 and 4/5 wait.
-				if points and points > 0 and not mine(owner) then other = true end
-				-- Only the spawning player sees an untagged x0.
-				local ownStart = points == 0 and (not owner or mine(owner))
-				if not ownStart and not cfg.gigafarm.maincatcher then continue end
-				local distance = distanceTo(disk.Position, true)
-				if ownStart then
-					if not firstDist or distance < firstDist then first, firstDist = disk, distance end
-				elseif not nearestDist or distance < nearestDist then
-					nearest, nearestDist = disk, distance
-				end
+	local function coconuts(now, origin)
+		local other = scanCoconuts(now)
+		local first, nearest, firstDist, nearestDist
+		for disk, ownStart in pairs(candidates) do
+			local point = disk.Position
+			if passAreaOnPath(point, origin) then continue end
+			local dx, dz = point.X - origin.X, point.Z - origin.Z
+			local dist = dx * dx + dz * dz
+			if ownStart then
+				if not firstDist or dist < firstDist then first, firstDist = disk, dist end
+			elseif not nearestDist or dist < nearestDist then
+				nearest, nearestDist = disk, dist
 			end
 		end
 		return first, nearest, other
 	end
 
-	local function nearestItem(list, token)
+	local function nearestItem(list, token, origin, now)
+		if not next(list) then return nil end
 		local best, bestDist
+		local center, size = currentField.Position, currentField.Size
+		-- The sphere enclosing the entire zone also encloses any rotated field.
+		-- Use exact zone raycasts for candidates inside the conservative boundary.
+		local radius2 = (size.X * size.X + size.Y * size.Y + size.Z * size.Z) * 0.25 + 1
+		local ox, oz = origin.X, origin.Z
 		for obj in pairs(list) do
-			if (skipped[obj] or 0) > os.clock() then continue end
-			if not (obj.Name == true or obj.Parent) or not obj.Position then continue end
-			local d = distanceTo(obj.Position, true)
-			if token and d <= 3 and obj.Name == true and getFieldAt(obj.Position) == currentField then
-				skipped[obj] = math.huge
-			elseif (not token or d > 3) and (not bestDist or d < bestDist) and getFieldAt(obj.Position) == currentField and not passAreaOnPath(obj.Position) then
+			if (skipped[obj] or 0) > now then continue end
+			local cached = obj.Name == true
+			if not cached and not obj.Parent then continue end
+			local p = obj.Position
+			if not p then continue end
+			local dx, dz = p.X - ox, p.Z - oz
+			local d = dx * dx + dz * dz
+			if token and d <= 9 then
+				if cached and onField(obj, p, now) then skipped[obj] = math.huge end
+				continue
+			end
+			if bestDist and d >= bestDist then continue end
+			local x, z = p.X - center.X, p.Z - center.Z
+			if x * x + z * z > radius2 then continue end
+			if onField(obj, p, now) and not passAreaOnPath(p, origin) then
 				best, bestDist = obj, d
 			end
 		end
 		return best
 	end
 
-	local function assess(now)
-		local first, nearest, other = coconuts()
+	local function assess(now, origin)
+		local first, nearest, other = coconuts(now, origin)
 		if now >= nextRead or (other and not lastOther) then
 			nextRead = now + 1.5
 			readCounters()
@@ -57020,15 +57077,19 @@ do
 		local now = os.clock()
 		if now < nextStep or not currentField then return end
 		nextStep = now + (cfg.gigafarm.maincatcher and 0.05 or 0.2)
-		local coconut = assess(now)
-		local entered = (coconut or #passAreas > 0)
-			and getFieldAt(getRootPart().Position) == currentField
+		local origin = getRootPart().Position
+		local coconut = assess(now, origin)
+		local entered = (coconut or #passAreas > 0) and getFieldAt(origin) == currentField
 		if giga.waiting or entered then
 			nextStep, nextMove = 0, 0
 			stopMovement()
 			state.stopface = nil
 			error("return", 0)
 		end
+	end
+
+	function giga.due()
+		return os.clock() >= nextStep
 	end
 
 	function giga.step()
@@ -57042,16 +57103,17 @@ do
 		end
 		setField(field)
 		local wasWaiting = giga.waiting
-		local coconut, first = assess(now)
+		local origin = getRootPart().Position
+		local coconut, first = assess(now, origin)
 		if giga.waiting then
 			holdOutside(now)
 			return
 		end
 		if exitPoint then
-			getHumanoid():MoveTo(getRootPart().Position)
+			getHumanoid():MoveTo(origin)
 			exitPoint, nextMove = nil, 0
 		end
-		if getFieldAt(getRootPart().Position) ~= currentField then
+		if getFieldAt(origin) ~= currentField then
 			if first and (wasWaiting or lastTarget == first) and distanceTo(first.Position, true) < 100 then
 				status("Catching own x0")
 				lastTarget = first
@@ -57064,13 +57126,14 @@ do
 			return
 		end
 
-		if avoidPassedCombo(now) then return end
-		local shower = not coconut and nearestItem(tracked.showers)
+		if avoidPassedCombo(now, origin) then return end
+		local shower = not coconut and nearestItem(tracked.showers, false, origin, now)
 		local lob = not coconut and not shower and inspireLobs.pick()
-		if lob and passAreaOnPath(lob.Position) then lob = nil end
-		local target = coconut or shower or lob or nearestItem(tracked.tokenlink, true) or nearestItem(tracked.tokens, true)
+		if lob and passAreaOnPath(lob.Position, origin) then lob = nil end
+		local target = coconut or shower or lob or nearestItem(tracked.tokenlink, true, origin, now)
+			or nearestItem(tracked.tokens, true, origin, now)
 		if target ~= lastTarget then
-			if not target and lastTarget then getHumanoid():MoveTo(getRootPart().Position) end
+			if not target and lastTarget then getHumanoid():MoveTo(origin) end
 			lastTarget, targetSince, nextMove = target, now, 0
 		elseif target and not coconut and not shower and not lob and now - targetSince > 3 then
 			skipped[target] = now + 2
@@ -57078,7 +57141,7 @@ do
 			return
 		end
 		if cfg.gigafarm.maincatcher and coconut then
-			local points = pointsAndOwner(coconut)
+			local points = scores[coconut]
 			status(points and "Main catcher x" .. points or "Catching Combo Coconut")
 		elseif not target and passAreas[1] then
 			local points = passAreas[1].points
@@ -57088,7 +57151,7 @@ do
 		end
 		if target and now >= nextMove then
 			local p = target.Position
-			getHumanoid():MoveTo(Vector3.new(p.X, getRootPart().Position.Y, p.Z))
+			getHumanoid():MoveTo(Vector3.new(p.X, origin.Y, p.Z))
 			nextMove = now + (coconut and cfg.gigafarm.maincatcher and 0.1 or 0.25)
 		end
 	end
@@ -57102,6 +57165,9 @@ do
 		giga.waiting, lastOther, exitPoint, lastTarget = false, nil, nil, nil
 		nextRead, nextStep, nextMove, nextMoveTime = 0, 0, 0, nil
 		table.clear(skipped)
+		table.clear(locations)
+		table.clear(candidates)
+		table.clear(scores)
 		table.clear(passAreas)
 		sidestepping = false
 		if gigaActive() then
@@ -64681,6 +64747,7 @@ do
 
 	autofarmLoop = function()
 		while RunService.Heartbeat:Wait() do
+			if gigaActive() and not giga.due() then continue end
 			if not state.stop and not state.fasttween then
 				if getHumanoid().Health == 0 then
 					localPlayer.CharacterAdded:Wait()
@@ -65031,6 +65098,42 @@ function ui.addOptimization()
 		end
 	end
 
+	-- When several switches start together, visit each folder just once and
+	-- share a single work budget across the map. Never poll after startup.
+	local pending, busy = {}, false
+	local function prime(root, visit)
+		local jobs = pending[root]
+		if not jobs then
+			jobs = {}
+			pending[root] = jobs
+		end
+		jobs[visit] = true
+		if not busy then
+			busy = true
+			task.defer(function()
+				local budget = 500
+				while not closed do
+					local source, batch = next(pending)
+					if not source then break end
+					pending[source] = nil
+					if not next(batch) then continue end
+					for _, obj in ipairs(source:GetDescendants()) do
+						if closed or not next(batch) then break end
+						for callback in pairs(batch) do callback(obj) end
+						budget -= 1
+						if budget == 0 then
+							task.wait()
+							budget = 500
+						end
+					end
+					table.clear(batch)
+				end
+				busy = false
+			end)
+		end
+		return jobs
+	end
+
 	local function watch(root, filter, prop, value, reduceRate)
 		local saved, rates, stopped = {}, {}, false
 		local function added(obj)
@@ -65053,17 +65156,10 @@ function ui.addOptimization()
 		end
 		local add = root.DescendantAdded:Connect(added)
 		local remove = root.DescendantRemoving:Connect(removed)
-		-- Batch the initial map pass. Later updates come only from hierarchy events.
-		task.defer(function()
-			if stopped then return end
-			for index, obj in ipairs(root:GetDescendants()) do
-				if stopped then return end
-				added(obj)
-				if index % 500 == 0 then task.wait() end
-			end
-		end)
+		local batch = prime(root, added)
 		return function()
 			stopped = true
+			batch[added] = nil
 			add:Disconnect()
 			remove:Disconnect()
 			for obj in pairs(saved) do removed(obj) end
@@ -65080,14 +65176,23 @@ function ui.addOptimization()
 	local function worldFolder(name)
 		return function() return named(workspace, name, hide) end
 	end
-	local function particleParts(name)
+	local function particleParts(names)
 		return named(workspace, "Particles", function(root)
 			return watch(root, function(obj)
 				if not geometry(obj) then return false end
 				while obj and obj.Parent ~= root do obj = obj.Parent end
-				return obj and obj.Name == name
+				return obj and names[obj.Name]
 			end, "LocalTransparencyModifier", 1)
 		end)
+	end
+	local function mapObjects(filter, prop, value, includeMap)
+		local function attach(root)
+			return watch(root, filter, prop, value)
+		end
+		local decor = named(workspace, "Decorations", attach)
+		local fields = named(workspace, "FieldDecos", attach)
+		if includeMap then return group(decor, fields, named(workspace, "Map", attach)) end
+		return group(decor, fields)
 	end
 	local function cosmetic(obj)
 		if not (obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")) then return false end
@@ -65106,13 +65211,22 @@ function ui.addOptimization()
 
 	ScreenGui.Destroying:Connect(function()
 		closed = true
+		table.clear(pending)
 		for key, stop in pairs(running) do
 			stop()
 			running[key] = nil
 		end
 	end)
+	local options = {}
+	folder.AddSwitch("Max Optimization", function(maximum)
+		if closed then return end
+		for _, sync in ipairs(options) do sync(maximum) end
+		if #options > 0 then folder.Refresh() end
+	end, "antilag", "maximum", {
+		Tooltip = "Apply all visual optimizations in every mode.\nTurn off to restore your individual settings.",
+	})
 	local function option(key, title, start, tip)
-		folder.AddSwitch(title, function(on)
+		local function apply(on)
 			if closed then return end
 			if on and not running[key] then
 				running[key] = start()
@@ -65120,7 +65234,14 @@ function ui.addOptimization()
 				running[key]()
 				running[key] = nil
 			end
-		end, "antilag", key, { Tooltip = tip })
+		end
+		local toggle = folder.AddSwitch(title, apply, "antilag", key, { Tooltip = tip })
+		local function sync(maximum)
+			toggle.SetVisible(not maximum)
+			apply(maximum or cfg.antilag[key])
+		end
+		table.insert(options, sync)
+		if cfg.antilag.maximum then sync(true) end
 	end
 
 	option("tokens", "Hide Tokens", worldFolder("Collectibles"), "Hide tokens and token links. Collection stays active.")
@@ -65140,10 +65261,10 @@ function ui.addOptimization()
 		end)
 	end, "Keep balloon positions and hive conversion available.")
 	option("precise", "Hide Precise Targets", function()
-		return particleParts("Crosshair")
+		return particleParts({ Crosshair = true })
 	end, "Hide crosshair artwork while keeping target detection.")
 	option("stations", "Hide Marks", function()
-		return group(named(workspace, "Stations", hide), particleParts("AreaRing"))
+		return group(named(workspace, "Stations", hide), particleParts({ AreaRing = true }))
 	end, "Hide marks and rings while keeping their positions.")
 	option("players", "Hide Other Players", function()
 		return children(getService("Players"), function(player)
@@ -65162,6 +65283,20 @@ function ui.addOptimization()
 	option("postfx", "Disable Post Effects", function()
 		return group(postEffects(Lighting), follow(workspace, "CurrentCamera", postEffects))
 	end, "Reduce bloom, depth of field, sun rays and blur.")
+	option("fieldfx", "Hide Field Effects", function()
+		return particleParts({ Bubble = true, DustBunnyInstance = true, Triangle = true })
+	end, "Hide bubble, fuzz bomb and triangle models.\nKeep live targets and warning circles.")
+	option("maptextures", "Hide Map Textures", function()
+		return mapObjects(function(obj) return obj:IsA("Decal") end, "LocalTransparencyModifier", 1, true)
+	end, "Hide map decals and textures. Keep token icons and game UI intact.")
+	option("scenery", "Hide Scenery", function()
+		return mapObjects(function(obj)
+			return obj:IsA("BasePart") and not obj.CanCollide
+		end, "LocalTransparencyModifier", 1, false)
+	end, "Hide non-colliding decorations. Keep walls, paths and platforms.")
+	option("maplights", "Disable Map Lights", function()
+		return mapObjects(function(obj) return obj:IsA("Light") end, "Enabled", false, true)
+	end, "Disable lights on map geometry and decorations.")
 	folder.Toggle(true)
 end
 
