@@ -256,6 +256,8 @@ local cfg = {
 	antilag = {
 		tokens = false,
 		particles = false,
+		shadows = false,
+		postfx = false,
 		precise = false,
 		dupedtokens = false,
 		stations = false,
@@ -64958,6 +64960,211 @@ if isfile("atlasplanters-" .. localPlayer.Name .. ".json") then
 	end
 end
 
+-- Reversible client graphics. Each switch owns its listeners and its original values.
+function ui.addOptimization()
+	local folder = controls.gigafarm.AddFolder("Optimization", true)
+	local running = {}
+	local closed = false
+
+	local function change(obj, prop, value, saved)
+		local old = obj[prop]
+		if old == value then return end
+		obj[prop] = value
+		saved[obj] = old
+	end
+
+	local function undo(obj, prop, value, old)
+		-- Keep newer values set by the game.
+		if obj[prop] == value then obj[prop] = old end
+	end
+
+	local function group(...)
+		local stops = { ... }
+		return function()
+			for _, stop in ipairs(stops) do stop() end
+		end
+	end
+
+	-- Watch a named folder even if it is created later or replaced during play.
+	local function children(parent, accept, attach)
+		local active, stopped = {}, false
+		local function added(child)
+			if not stopped and not active[child] and accept(child) and child:IsDescendantOf(parent) then
+				active[child] = attach(child)
+			end
+		end
+		local function removed(child)
+			if active[child] then
+				active[child]()
+				active[child] = nil
+			end
+		end
+		local add = parent.ChildAdded:Connect(added)
+		local remove = parent.ChildRemoved:Connect(removed)
+		for _, child in ipairs(parent:GetChildren()) do added(child) end
+		return function()
+			stopped = true
+			add:Disconnect()
+			remove:Disconnect()
+			for child in pairs(active) do removed(child) end
+		end
+	end
+
+	local function named(parent, name, attach)
+		return children(parent, function(child) return child.Name == name end, attach)
+	end
+
+	local function follow(parent, prop, attach)
+		local stop, closedHere
+		local function refresh()
+			if closedHere then return end
+			if stop then stop() end
+			local current = parent[prop]
+			stop = current and attach(current)
+		end
+		local signal = parent:GetPropertyChangedSignal(prop):Connect(refresh)
+		refresh()
+		return function()
+			closedHere = true
+			signal:Disconnect()
+			if stop then stop() end
+		end
+	end
+
+	local function watch(root, filter, prop, value, reduceRate)
+		local saved, rates, stopped = {}, {}, false
+		local function added(obj)
+			if stopped or saved[obj] ~= nil or not filter(obj, root) then return end
+			if not obj:IsDescendantOf(root) then return end
+			pcall(change, obj, prop, value, saved)
+			if reduceRate and obj:IsA("ParticleEmitter") and rates[obj] == nil then
+				pcall(change, obj, "Rate", 0, rates)
+			end
+		end
+		local function removed(obj)
+			if saved[obj] ~= nil then
+				pcall(undo, obj, prop, value, saved[obj])
+				saved[obj] = nil
+			end
+			if rates[obj] ~= nil then
+				pcall(undo, obj, "Rate", 0, rates[obj])
+				rates[obj] = nil
+			end
+		end
+		local add = root.DescendantAdded:Connect(added)
+		local remove = root.DescendantRemoving:Connect(removed)
+		-- Batch the initial map pass. Later updates come only from hierarchy events.
+		task.defer(function()
+			if stopped then return end
+			for index, obj in ipairs(root:GetDescendants()) do
+				if stopped then return end
+				added(obj)
+				if index % 500 == 0 then task.wait() end
+			end
+		end)
+		return function()
+			stopped = true
+			add:Disconnect()
+			remove:Disconnect()
+			for obj in pairs(saved) do removed(obj) end
+			for obj in pairs(rates) do removed(obj) end
+		end
+	end
+
+	local function geometry(obj)
+		return obj:IsA("BasePart") or obj:IsA("Decal")
+	end
+	local function hide(root)
+		return watch(root, geometry, "LocalTransparencyModifier", 1)
+	end
+	local function worldFolder(name)
+		return function() return named(workspace, name, hide) end
+	end
+	local function particleParts(name)
+		return named(workspace, "Particles", function(root)
+			return watch(root, function(obj)
+				if not geometry(obj) then return false end
+				while obj and obj.Parent ~= root do obj = obj.Parent end
+				return obj and obj.Name == name
+			end, "LocalTransparencyModifier", 1)
+		end)
+	end
+	local function cosmetic(obj)
+		if not (obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail")) then return false end
+		-- Planter, flower and field status markers must continue to function.
+		if obj.Name == "PuffshroomSpores" or obj.Name == "FireParticles" or obj.Name == "LeafBurst" or obj.Name == "Sparkles" then return false end
+		if obj:FindFirstAncestor("FlowerZones") or obj:FindFirstAncestor("WarningDisk") then return false end
+		local name = obj.Name:lower()
+		return not name:find("glitch", 1, true) and not name:find("corrupt", 1, true)
+	end
+	local function postEffects(root)
+		return watch(root, function(obj)
+			return obj:IsA("BloomEffect") or obj:IsA("DepthOfFieldEffect")
+				or obj:IsA("SunRaysEffect") or obj:IsA("BlurEffect")
+		end, "Enabled", false)
+	end
+
+	ScreenGui.Destroying:Connect(function()
+		closed = true
+		for key, stop in pairs(running) do
+			stop()
+			running[key] = nil
+		end
+	end)
+	local function option(key, title, start, tip)
+		folder.AddSwitch(title, function(on)
+			if closed then return end
+			if on and not running[key] then
+				running[key] = start()
+			elseif not on and running[key] then
+				running[key]()
+				running[key] = nil
+			end
+		end, "antilag", key, { Tooltip = tip })
+	end
+
+	option("tokens", "Hide Tokens", worldFolder("Collectibles"), "Hide tokens and token links. Collection stays active.")
+	option("dupedtokens", "Hide Duped Tokens", function()
+		return follow(workspace, "CurrentCamera", function(camera)
+			return named(camera, "DupedTokens", hide)
+		end)
+	end, "Keep duplicate token tracking for Glitched Field.")
+	option("particles", "Hide Particles", function()
+		return watch(workspace, cosmetic, "LocalTransparencyModifier", 1, true)
+	end, "Reduce particle emission and hide beams and trails.\nKeep field markers, planter smoke and landing circles.")
+	option("bees", "Hide Bees", worldFolder("Bees"), "Keep bee models and their abilities active.")
+	option("flowers", "Hide Flowers", worldFolder("Flowers"), "Hide flower graphics while keeping field and leaf tracking.")
+	option("balloons", "Hide Field Balloons", function()
+		return named(workspace, "Balloons", function(balloons)
+			return named(balloons, "FieldBalloons", hide)
+		end)
+	end, "Keep balloon positions and hive conversion available.")
+	option("precise", "Hide Precise Targets", function()
+		return particleParts("Crosshair")
+	end, "Hide crosshair artwork while keeping target detection.")
+	option("stations", "Hide Marks", function()
+		return group(named(workspace, "Stations", hide), particleParts("AreaRing"))
+	end, "Hide marks and rings while keeping their positions.")
+	option("players", "Hide Other Players", function()
+		return children(getService("Players"), function(player)
+			return player:IsA("Player") and player ~= localPlayer
+		end, function(player)
+			return follow(player, "Character", hide)
+		end)
+	end, "Hide other avatars locally. Keep player and character data.")
+	option("shadows", "Disable Shadows", function()
+		local saved = {}
+		pcall(change, Lighting, "GlobalShadows", false, saved)
+		return function()
+			if saved[Lighting] ~= nil then pcall(undo, Lighting, "GlobalShadows", false, saved[Lighting]) end
+		end
+	end, "Turn off global shadows without changing brightness.")
+	option("postfx", "Disable Post Effects", function()
+		return group(postEffects(Lighting), follow(workspace, "CurrentCamera", postEffects))
+	end, "Reduce bloom, depth of field, sun rays and blur.")
+	folder.Toggle(true)
+end
+
 local setupAttempts = 0
 
 while not (not (setupAttempts < 5) or not (not pcall(gameApi.SetupSecureCall) or not pcall(gameApi.Setup, gameApi))) do
@@ -67881,260 +68088,9 @@ Are you sure you want to enable it?]])
 
 				Debug.Toggle(true)
 
-				antiLagFolder.AddSwitch("Hide Tokens", function(n)
-					if n then
-						local n, p = pcall(function()
-							local u = require(ReplicatedStorage.CollectiblesAnimator)
-
-							if not isfunctionhooked(u.Spawn) then
-								local P
-
-								P = noHook(u.Spawn, function(...)
-									if not ... or not tracked then
-										return P(...)
-									else
-										tokenFilter.TokenSpawn(...)
-									end
-								end)
-
-								noHook(u.AnimateCollect, function()
-								end)
-
-								noHook(u.Destroy, function()
-								end)
-
-								noHook(u.Update, function()
-								end)
-
-								tokenFilter.list[u.AnimateCollect] = true
-								tokenFilter.list[u.Destroy] = true
-								tokenFilter.list[u.Update] = true
-								tokenFilter.list[u.Spawn] = true
-								local P = workspace:FindFirstChild("Collectibles")
-
-								if P then
-									P:Destroy()
-									tracked.tokenlink = {}
-									tracked.tokens = {}
-								end
-							end
-						end)
-
-						if not n then
-							ui.Notify("Hide Tokens", "Failed to hook function:\n" .. tostring(p))
-						end
-					end
-				end, "antilag", "tokens", { Hook = true })
-
-				antiLagFolder.AddSwitch("Hide Particles", function(n)
-					if n then
-						local n, p = pcall(function()
-							local o = require(ReplicatedStorage.LocalAmulets).CreatePlayerAmulets
-
-							if not isfunctionhooked(o) then
-								noHook(o, function()
-								end)
-
-								tokenFilter.list[o] = true
-							end
-
-							local o = require(ReplicatedStorage.LocalFX).ClientRun
-
-							if not isfunctionhooked(o) then
-								local l
-
-								l = noHook(o, function(...)
-									local G = { ... }
-									local u, y = G[1], G[2]
-									if not u or not y or not tracked or tokenFilter:LocalFX(u, y) then
-										return l(...)
-									end
-								end)
-
-								tokenFilter.list[o] = true
-								state.precise = true
-							end
-						end)
-
-						if not n then
-							ui.Notify("Hide Particles", "Failed to hook function:\n" .. tostring(p))
-						end
-					end
-				end, "antilag", "particles", { Hook = true })
-
-				antiLagFolder.AddSwitch("Hide Precise Targets", function(n)
-					if n then
-						local n, p = pcall(function()
-							local O = require(ReplicatedStorage.LocalFX).ClientRun
-
-							if not isfunctionhooked(O) then
-								local P
-
-								P = noHook(O, function(...)
-									local H = { ... }
-									local G, L = H[1], H[2]
-									if not G or not L or not tracked or tokenFilter:LocalFX(G, L) then
-										return P(...)
-									end
-								end)
-
-								tokenFilter.list[O] = true
-								state.precise = true
-							end
-						end)
-
-						if not n then
-							ui.Notify("Hide Precise Targets", "Failed to hook function:\n" .. tostring(p))
-						end
-					end
-				end, "antilag", "precise", { Hook = true })
-
-				antiLagFolder.AddSwitch("Hide Duped Tokens", function(n)
-					if n then
-						local n, p = pcall(function()
-							local y = require(ReplicatedStorage.DupedTokensAnimator)
-
-							if not isfunctionhooked(y.Spawn) then
-								local P
-
-								P = noHook(y.Spawn, function(H)
-									if not H or not tracked then
-										return P(H)
-									else
-										tokenFilter:DupedTokenSpawn(H)
-									end
-								end)
-
-								tokenFilter.list[y.Spawn] = true
-								local P
-
-								P = noHook(y.Destroy, function(H, Z)
-									if not H or not tracked then
-										return P(H, Z)
-									else
-										tokenFilter.DupedTokenDestroy(H)
-									end
-								end)
-
-								tokenFilter.list[y.Destroy] = true
-								local P
-
-								P = noHook(y.Charge, function(H)
-									if not H or not tracked then
-										return P(H)
-									else
-										tokenFilter.DupedTokenCharge(H)
-									end
-								end)
-
-								tokenFilter.list[y.Charge] = true
-								local P
-
-								P = noHook(y.Uncharge, function(O)
-									if not O or not tracked then
-										return P(O)
-									else
-										tokenFilter.DupedTokenUncharge(O)
-									end
-								end)
-
-								tokenFilter.list[y.Uncharge] = true
-								local P = workspace.Camera:FindFirstChild("DupedTokens")
-
-								if P then
-									P:Destroy()
-									tracked.dupedbear = {}
-									tracked.dupedsmiley = {}
-									tracked.dupedtokens = {}
-								end
-							end
-						end)
-
-						if not n then
-							ui.Notify("Hide Duped Tokens", "Failed to hook function:\n" .. tostring(p))
-						end
-					end
-				end, "antilag", "dupedtokens", { Hook = true })
-
-				antiLagFolder.AddSwitch("Hide Marks", function(n)
-					if n then
-						local n, p = pcall(function()
-							local L = require(ReplicatedStorage.ClientScripts.Listeners.StationsListener).Actions
-
-							if not isfunctionhooked(L.Spawn) then
-								local l
-
-								l = noHook(L.Spawn, function(u)
-									if tracked then
-										tokenFilter.StationSpawn(u)
-									else
-										return l(l)
-									end
-								end)
-
-								local l
-
-								l = noHook(L.AnimDestroy, function(u)
-									if tracked then
-										tracked.precisemark[u.Id] = nil
-										tracked.marks[u.Id] = nil
-									else
-										return l(l)
-									end
-								end)
-
-								tokenFilter.list[L.AnimDestroy] = true
-								tokenFilter.list[L.Spawn] = true
-								local l = workspace:FindFirstChild("Stations")
-
-								if l then
-									l:Destroy()
-									tracked.precisemark = {}
-									tracked.marks = {}
-								end
-							end
-						end)
-
-						if not n then
-							ui.Notify("Hide Marks", "Failed to hook function:\n" .. tostring(p))
-						end
-					end
-				end, "antilag", "stations", { Hook = true })
-
-				antiLagFolder.AddSwitch("Hide Bees", function(n)
-					if n and not connections:Get("bees") then
-						for n, n in ipairs(workspace.Bees:GetChildren()) do
-							n:Destroy()
-						end
-
-						connections:Add("bees", workspace.Bees.ChildAdded:Connect(function(n)
-							RunService.Heartbeat:Wait()
-							n:Destroy()
-						end))
-					end
-				end, "antilag", "bees")
-
-				antiLagFolder.AddSwitch("Hide Flowers", function(n)
-					if n then
-						local n = workspace:FindFirstChild("Flowers")
-
-						if n then
-							n:Destroy()
-						end
-					end
-				end, "antilag", "flowers")
-
-				antiLagFolder.AddSwitch("Destroy Balloons", function(n)
-					if n then
-						local n = workspace.Balloons:FindFirstChild("FieldBalloons")
-
-						if n then
-							n:Destroy()
-						end
-
-						tracked.balloons = {}
-					end
-				end, "antilag", "balloons")
+				ui.addOptimization()
+				antiLagFolder.AddLabel("See GigaFarm > Optimization")
+				antiLagFolder.AddLabel("Rejoin to undo Destroy options")
 
 				local destroyTexturesSwitch = antiLagFolder.AddSwitch("Destroy Textures", function(n)
 					if not n then
@@ -68495,26 +68451,6 @@ Are you sure you want to enable it?]])
 						end
 					end
 				end, "antilag", "norender")
-
-				antiLagFolder.AddSwitch("Hide Other Players", function(n)
-					if n and not connections:Get("antilagplayers") then
-						for n, n in game.Players:GetPlayers() do
-							if n ~= localPlayer then
-								n.Character:Destroy()
-							end
-						end
-
-						connections:Add("antilagplayers", game.Players.PlayerAdded:Connect(function(n)
-							if n ~= localPlayer then
-								threadCount += 1
-
-								connections:Add(threadCount, n.CharacterAdded:Connect(function(n)
-									n:Destroy()
-								end))
-							end
-						end))
-					end
-				end, "antilag", "players")
 
 				antiLagFolder.AddSwitch("Hide BSS UI", function(n)
 					localPlayer.PlayerGui.ScreenGui.Enabled = not n
