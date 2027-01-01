@@ -2625,6 +2625,7 @@ do
 
 					callback()
 				end)
+				return clone5
 			end
 
 			folderApi.AddSwitch = function(text, callback, configSource, configKey, options)
@@ -56745,6 +56746,31 @@ do
 	local lastOther, exitPoint, exitTime, lastTarget, targetSince
 	local skipped = setmetatable({}, { __mode = "k" })
 
+	-- These holds belong to this session only. "armed" keeps farming until 35/40.
+	local manual, skipAutoWait
+	local function holding()
+		return manual == "now" or manual == "combo"
+	end
+
+	local function setExit(mode)
+		local returning = holding()
+		manual = mode
+		if holding() then
+			giga.waiting, lastOther, skipAutoWait = true, nil, false
+		elseif returning then
+			-- A manual return wins over automatic 35/40 + 4/5 for this charge.
+			giga.waiting, lastOther, skipAutoWait = false, nil, true
+		end
+		nextStep, nextMove, nextRead = 0, 0, 0
+		if giga.comboButton then
+			giga.comboButton.Text = mode == "combo" and "Return to field"
+				or mode == "armed" and "Cancel 35/40 exit" or "Leave at 35/40 Combo"
+		end
+		if giga.exitButton then
+			giga.exitButton.Text = mode == "now" and "Return to field" or "Leave field now"
+		end
+	end
+
 	local function passiveKey(name)
 		local id = tostring(name or ""):lower():gsub("[^a-z]", "")
 		if id == "combococonuts" or id == "combococonut" then return "combo" end
@@ -56763,7 +56789,13 @@ do
 				elseif update.Action == "Update" and type(update.Values) == "table" then
 					counters[key] = tonumber(update.Values[1])
 				end
-				if key == "combo" and counters.combo ~= nil then resetUntil = 0 end
+				if key == "combo" and counters.combo ~= nil then
+					resetUntil = 0
+					if counters.combo < 35 then skipAutoWait = false end
+					if manual == "armed" and counters.combo >= 35 and counters.combo <= 40 then
+						setExit("combo")
+					end
+				end
 				nextRead = 0
 			end
 		end
@@ -56820,6 +56852,26 @@ do
 		if giga.meters then
 			local value = "Combo " .. (combo or "?") .. "/40    Inspire " .. (inspire or "?") .. "/5"
 			if giga.meters.Text ~= value then giga.meters.Text = value end
+		end
+	end
+
+	function giga.toggleExit(mode)
+		if holding() then
+			if manual ~= mode then
+				ui.Notify("GigaFarm", "Press Return to field to resume")
+				return
+			end
+			setExit(nil)
+			status("Returning to " .. cfg.gigafarm.field)
+		elseif manual == "armed" and mode == "combo" then
+			setExit(nil)
+		elseif not gigaActive() or not availableZone(cfg.gigafarm.field) then
+			ui.Notify("GigaFarm", "Choose a field and enable Field Farm or Main Combo Catcher")
+		elseif mode == "now" then
+			setExit("now")
+		else
+			readCounters()
+			setExit(combo and combo >= 35 and "combo" or "armed")
 		end
 	end
 
@@ -56895,7 +56947,7 @@ do
 	-- update or the farming heartbeat here. The normal loop handles recovery.
 	local preview, pending = {}, {}
 	local function chaseNow()
-		if not cfg.gigafarm.maincatcher then return end
+		if holding() or not cfg.gigafarm.maincatcher then return end
 		nextStep = 0
 		if state.stop or state.fasttween or not threads:Get("Autofarm") or not currentField
 			or cfg.gigafarm.field ~= currentFieldName or not availableFields[currentFieldName] then return end
@@ -57030,10 +57082,23 @@ do
 	end
 
 	local function assess(now, origin)
+		if holding() then
+			if now >= nextRead then
+				nextRead = now + 1.5
+				readCounters()
+			end
+			giga.waiting = true
+			return nil
+		end
 		local first, nearest, other, score = coconuts(now, origin)
 		if now >= nextRead or (other and not lastOther) then
-			nextRead = now + 1.5
+			nextRead = now + (manual == "armed" and 0.2 or 1.5)
 			readCounters()
+		end
+		if first or (combo and combo < 35) then skipAutoWait = false end
+		if manual == "armed" and combo and combo >= 35 and not first then
+			setExit("combo")
+			return nil
 		end
 		if first then
 			-- The x0 disk can arrive before the UI resets from 35+ to 0.
@@ -57051,7 +57116,7 @@ do
 			elseif giga.waiting then
 				-- Allow a brief gap between two consecutive landing disks.
 				if not lastOther or now - lastOther >= 1 then giga.waiting = false end
-			elseif other and combo and combo >= 35 and inspire == 4 then
+			elseif not skipAutoWait and other and combo and combo >= 35 and inspire == 4 then
 				giga.waiting = true
 			end
 			if lastOther and now - lastOther >= 1 then lastOther = nil end
@@ -57100,7 +57165,7 @@ do
 		if getFieldAt(root) ~= currentField then
 			if exitPoint or lastTarget then getHumanoid():MoveTo(root) end
 			exitPoint, lastTarget = nil, nil
-			status("Waiting outside for Combo")
+			status(holding() and "Outside - press Return to field" or "Waiting outside for Combo")
 			return
 		end
 		if now < nextMove then return end
@@ -57108,7 +57173,7 @@ do
 			exitPoint = findExit(currentField, root, exitPoint)
 			exitTime = now + 3
 		end
-		status(exitPoint and "Leaving for Combo" or "Looking for a clear exit")
+		status(exitPoint and (holding() and "Leaving field" or "Leaving for Combo") or "Looking for a clear exit")
 		getHumanoid():MoveTo(exitPoint or root)
 		nextMove = now + (exitPoint and 0.35 or 1)
 	end
@@ -57198,7 +57263,11 @@ do
 			connections:Cancel("movetofinished")
 			stopMovement()
 		end
-		giga.waiting, lastOther, exitPoint, lastTarget = false, nil, nil, nil
+		if not gigaActive() then
+			setExit(nil)
+			skipAutoWait = false
+		end
+		giga.waiting, lastOther, exitPoint, lastTarget = holding(), nil, nil, nil
 		nextRead, nextStep, nextMove, nextMoveTime = 0, 0, 0, nil
 		table.clear(skipped)
 		table.clear(locations)
@@ -65431,6 +65500,8 @@ do
 				local catcher = farm.AddSwitch("Main Combo Catcher", giga.restart, "gigafarm", "maincatcher", {
 					Tooltip = "Catch every multiplier on the selected field.\nYour own x0 comes first. No passive wait.",
 				})
+				giga.comboButton = farm.AddButton("Leave at 35/40 Combo", function() giga.toggleExit("combo") end)
+				giga.exitButton = farm.AddButton("Leave field now", function() giga.toggleExit("now") end)
 				farm.AddSwitch("Auto Oil", nil, "gigafarm", "autooil", {
 					Tooltip = "Keep Oil active while Main Combo Catcher is on.\nUses your own supply. No server required.",
 				})
@@ -65523,8 +65594,21 @@ do
 	srv.AddLabel("Use Connection on the local panel")
 	local status = srv.AddLabel("Status: -")
 
+	-- Bloom Shaker only works in a field. Let the queue choose a different
+	-- participant while this account waits outside or travels to its field.
+	local function bloomReady()
+		if giga.waiting or state.stop or state.fasttween then return false end
+		local char = localPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local humanoid = char and char:FindFirstChild("Humanoid")
+		if not root or not humanoid or humanoid.Health <= 0 then return false end
+		local zone = getFieldAt(root.Position)
+		return zone ~= nil and (not gigaActive() or zone.Name == cfg.gigafarm.field)
+	end
+
 	local function useItem(name)
 		if name == "Oil" and personalOil() then return false end
+		if name == "Bloom Shaker" and not bloomReady() then return false end
 		local ok = pcall(function()
 			gameApi:Event("PlayerActivesCommand", { Name = name })
 		end)
@@ -65552,6 +65636,7 @@ do
 			row.count = now >= row.hold and count or math.min(row.count, count)
 			local stock = { count = row.count, used = row.used }
 			if name == "Oil" and personalOil() then stock.reserved = true end
+			if name == "Bloom Shaker" and not bloomReady() then stock.reserved = true end
 			stocks[name] = stock
 		end
 		rows = active
@@ -65570,7 +65655,7 @@ do
 			row.handled = turn.id
 			if useItem(name) then
 				row.count -= 1
-				row.used, row.hold = reply.now, os.clock() + 4
+				row.used, row.hold = reply.now, os.clock() + math.min(4, q.interval - 0.5)
 				stocks[name].count, stocks[name].used = row.count, row.used
 				changed = true
 			end
@@ -65662,9 +65747,9 @@ do
 				continue
 			end
 			status.Text = "Status: running"
-			local interval = math.max(5, tonumber(sv.interval) or 15)
+			local interval = math.max(2, tonumber(sv.interval) or 15)
 
-			if os.clock() >= holdUntil and os.clock() - lastPublish >= 3 then
+			if os.clock() >= holdUntil and os.clock() - lastPublish >= math.min(3, interval) then
 				lastPublish = os.clock()
 				local c = getCount(sv.item)
 				if c then
@@ -65704,7 +65789,7 @@ do
 				if not useItem(sv.item) then continue end
 				myState.count -= 1
 				myState.used = snap.now
-				holdUntil = os.clock() + 4
+				holdUntil = os.clock() + math.min(4, interval - 0.5)
 				api("POST", "/put/acc_" .. me, { count = myState.count, used = myState.used })
 			end
 		end
