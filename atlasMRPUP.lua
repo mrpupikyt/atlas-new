@@ -41862,7 +41862,10 @@ do
 								end)
 							end
 						else
-							local comboCoconutEntry = { Name = true, Position = effectData.Pos, Points = effectData.Points, Owner = effectData.Owner or effectData.Player }
+							local comboCoconutEntry = {
+								Name = true, Position = effectData.Pos, Points = effectData.Points,
+								Owner = effectData.OwnerUserId or effectData.Owner or effectData.OwnerId or effectData.Player,
+							}
 							threadCount += 1
 							tracked.combococonuts[comboCoconutEntry] = true
 
@@ -56895,14 +56898,17 @@ do
 		for disk in pairs(tracked.combococonuts) do
 			if onField(disk) and not passAreaOnPath(disk.Position) then
 				local points, owner = pointsAndOwner(disk)
+				-- Alts still need to detect other chains for the 35/40 and 4/5 wait.
+				if points and points > 0 and not mine(owner) then other = true end
+				-- Only the spawning player sees an untagged x0.
+				local ownStart = points == 0 and (not owner or mine(owner))
+				if not ownStart and not cfg.gigafarm.maincatcher then continue end
 				local distance = distanceTo(disk.Position, true)
-				-- Only the spawning player sees x0. It must be caught before a shared chain exists.
-				if points == 0 and (not owner or mine(owner)) then
+				if ownStart then
 					if not firstDist or distance < firstDist then first, firstDist = disk, distance end
-				elseif points and points > 0 and not mine(owner) then
-					other = true
+				elseif not nearestDist or distance < nearestDist then
+					nearest, nearestDist = disk, distance
 				end
-				if not nearestDist or distance < nearestDist then nearest, nearestDist = disk, distance end
 			end
 		end
 		return first, nearest, other
@@ -57013,7 +57019,7 @@ do
 		if now < nextStep or not currentField then return end
 		nextStep = now + (cfg.gigafarm.maincatcher and 0.05 or 0.2)
 		local coconut = assess(now)
-		local entered = cfg.gigafarm.maincatcher and (coconut or #passAreas > 0)
+		local entered = (coconut or #passAreas > 0)
 			and getFieldAt(getRootPart().Position) == currentField
 		if giga.waiting or entered then
 			nextStep, nextMove = 0, 0
@@ -57076,7 +57082,7 @@ do
 			local points = passAreas[1].points
 			status(points and "Skipping Combo x" .. points or "Checking Combo count")
 		else
-			status(coconut and "Catching Combo Coconut" or shower and "Catching Star Shower" or lob and "Catching Inspire Lob" or "Tokens in " .. field)
+			status(coconut and "Catching own x0" or shower and "Catching Star Shower" or lob and "Catching Inspire Lob" or "Tokens in " .. field)
 		end
 		if target and now >= nextMove then
 			local p = target.Position
@@ -65016,7 +65022,7 @@ do
 				farm.AddSwitch("Farm Selected Field", function()
 					if not gigaSettings.maincatcher then giga.restart() end
 				end, "gigafarm", "fieldfarm", {
-					Tooltip = "Prioritize this field over other tasks.\nWait outside for another combo at 35+/40 and 4/5.",
+					Tooltip = "Prioritize this field over other tasks.\nOnly chase your own x0 unless Main Combo Catcher is on.\nWait outside for another combo at 35+/40 and 4/5.",
 				})
 				local catcher = farm.AddSwitch("Main Combo Catcher", giga.restart, "gigafarm", "maincatcher", {
 					Tooltip = "Catch all combos on Main Field.\nSkip x2, x3, x13 and x14 elsewhere.\nNo passive wait.",
