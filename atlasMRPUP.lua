@@ -26,9 +26,15 @@ local RunService = getService("RunService")
 local Lighting = getService("Lighting")
 
 local http_request = (function(rawRequest)
-	local function allowed(url)
+	local function allowed(url, headers)
 		if type(url) ~= "string" then
 			return false
+		end
+		local endpoint = url:match("^http://127%.0%.0%.1:%d+/client/(.+)$")
+		if endpoint then
+			return type(headers) == "table" and type(headers["X-Giga-Client"]) == "string"
+				and #headers["X-Giga-Client"] == 43 and (endpoint == "all" or endpoint == "turn"
+				or endpoint:match("^put/acc_[a-z0-9_]+$") ~= nil)
 		end
 		if url:find("^https://discord%.com/api/webhooks/") or url:find("^https://discordapp%.com/api/webhooks/") then
 			return true
@@ -40,7 +46,7 @@ local http_request = (function(rawRequest)
 			or url:find("^http://172%.3[01]%.%d+%.%d+:%d+/") ~= nil
 	end
 	return function(options)
-		if type(options) ~= "table" or not allowed(options.Url) then
+		if type(options) ~= "table" or not allowed(options.Url, options.Headers) then
 			return { Success = false, StatusCode = 0, StatusMessage = "Blocked (not allowed address)" }
 		end
 		return rawRequest(options)
@@ -147,7 +153,7 @@ local cfg = {
 		jumpshortcuts = false,
 		cannon = false,
 	},
-	gigafarm = { server = "", fieldfarm = false, maincatcher = false, mainfield = "None", inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
+	gigafarm = { server = "", fieldfarm = false, maincatcher = false, autooil = false, inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
 	autofarm = {
 		enabled = false,
 		autosprinkler = false,
@@ -5685,7 +5691,7 @@ do
 		local L = n.Name
 
 		if L == "WarningDisk" then
-			if cfg.autofarm.farmmeteorshowers and RunService.Heartbeat:Wait() and n.BrickColor.Name == "Royal purple" then
+			if cfg.autofarm.farmmeteorshowers and not cfg.gigafarm.maincatcher and RunService.Heartbeat:Wait() and n.BrickColor.Name == "Royal purple" then
 				tracked.meteors[n] = true
 			end
 
@@ -5698,7 +5704,9 @@ do
 					state.coconuts += 1
 				end
 			elseif n.Size.X > 20 and n.Size.X < 40 and (cfg.autofarm.farmcoconuts or cfg.autofarm.farmcombococonuts or cfg.convert.coconut or gigaActive()) then
-				if n:FindFirstChild("GuiAttach") then
+				if cfg.gigafarm.maincatcher and giga.watchDisk then
+					giga.watchDisk(n)
+				elseif n:FindFirstChild("GuiAttach") then
 					tracked.combococonuts[n] = true
 				else
 					tracked.coconuts[n] = os.time()
@@ -5780,6 +5788,7 @@ do
 			elseif n.Size.X > 20 and n.Size.X < 40 then
 				tracked.combococonuts[n] = nil
 				tracked.coconuts[n] = nil
+				if giga.comboRemoved then giga.comboRemoved(n) end
 			elseif n.Size.X == 10 then
 				task.wait(2)
 
@@ -41882,10 +41891,12 @@ do
 							}
 							threadCount += 1
 							tracked.combococonuts[comboCoconutEntry] = true
+							if giga.comboAdded then giga.comboAdded(comboCoconutEntry) end
 
 							threads.list[threadCount] = task.delay(effectData.Dur, function()
 								if tracked then
 									tracked.combococonuts[comboCoconutEntry] = nil
+									if giga.comboRemoved then giga.comboRemoved(comboCoconutEntry) end
 								end
 							end)
 						end
@@ -56852,109 +56863,140 @@ do
 		return entry.hit
 	end
 
-	local passCombo = { [2] = true, [3] = true, [13] = true, [14] = true }
-	local passAreas, candidates, scores = {}, {}, {}
-	local sidestepping = false
-
-	-- Collect every skipped circle before choosing a path. Read each disk label once,
-	-- including when a live label changes from x0 to x1 on the same disk.
-	local function scanCoconuts(now)
-		table.clear(passAreas)
-		table.clear(candidates)
-		table.clear(scores)
+	-- The main catcher takes every multiplier on its selected field. Read live
+	-- labels once per scan and prioritize the private start over shared chains.
+	local function coconuts(now, origin)
 		local main = cfg.gigafarm.maincatcher
-		local skip = main and currentFieldName ~= cfg.gigafarm.mainfield
+		local first, nearest, firstDist, nearestDist, nearestScore
 		local other = false
 		for disk in pairs(tracked.combococonuts) do
 			if not (disk.Name == true or disk.Parent) then continue end
 			local p = disk.Position
 			if not p or not onField(disk, p, now) then continue end
 			local points, owner = pointsAndOwner(disk)
-			if skip and (points == nil or passCombo[points]) then
-				local radius = disk.Name == true and (tonumber(disk.Radius) or 13) or disk.Size.X * 0.5
-				table.insert(passAreas, { center = p, radius = math.max(13, radius) + 2, points = points })
-				continue
-			end
 			local ownStart = points == 0 and (not owner or mine(owner))
 			if not main and not ownStart then
+				-- Alts only observe other players' chains for the passive wait.
 				if points and points > 0 and not mine(owner) then other = true end
 				continue
 			end
-			-- A missing owner is expected for a private x0. Never give a foreign x0 that priority.
-			candidates[disk] = ownStart
-			scores[disk] = points
-		end
-		return other
-	end
-
-	-- A token on the far side of a skipped coconut must not draw us through its circle.
-	local function passAreaOnPath(goal, start)
-		if #passAreas == 0 then return nil end
-		local origin = start or getRootPart().Position
-		local dx, dz = goal.X - origin.X, goal.Z - origin.Z
-		local length2 = dx * dx + dz * dz
-		for _, area in ipairs(passAreas) do
-			local x, z = area.center.X - origin.X, area.center.Z - origin.Z
-			local t = length2 > 0 and math.clamp((x * dx + z * dz) / length2, 0, 1) or 0
-			if (x - t * dx)^2 + (z - t * dz)^2 < area.radius^2 then return area end
-		end
-		return nil
-	end
-
-	local function clearSpot(root, area)
-		local best, shortest = nil, math.huge
-		local params = RaycastParams.new()
-		params.FilterType = Enum.RaycastFilterType.Include
-		params.FilterDescendantsInstances = { workspace.Map, workspace.Gates, workspace.Decorations }
-		params.RespectCanCollide = true
-		local center = area.center
-		local start = math.atan2(root.Z - center.Z, root.X - center.X)
-		for i = 0, 15 do
-			local angle = start + i * math.pi / 8
-			local radius = area.radius + 2
-			local p = Vector3.new(center.X + math.cos(angle) * radius, root.Y, center.Z + math.sin(angle) * radius)
-			local cost = (p.X - root.X)^2 + (p.Z - root.Z)^2
-			if cost >= shortest or passAreaOnPath(p, p) or getFieldAt(p) ~= currentField then continue end
-			if workspace:Raycast(root, p - root, params) then continue end
-			best, shortest = p, cost
-			if i == 0 then break end
-		end
-		return best
-	end
-
-	local function avoidPassedCombo(now, root)
-		if #passAreas == 0 and not sidestepping then return false end
-		local area = passAreaOnPath(root, root)
-		if not area then
-			if sidestepping then
-				getHumanoid():MoveTo(root)
-				sidestepping, nextMove = false, 0
-			end
-			return false
-		end
-		if not sidestepping or now >= nextMove then
-			getHumanoid():MoveTo(clearSpot(root, area) or root)
-			sidestepping, lastTarget, nextMove = true, nil, now + 0.15
-		end
-		status(area.points and "Skipping Combo x" .. area.points or "Checking Combo count")
-		return true
-	end
-
-	local function coconuts(now, origin)
-		local other = scanCoconuts(now)
-		local first, nearest, firstDist, nearestDist
-		for disk, ownStart in pairs(candidates) do
-			local point = disk.Position
-			if passAreaOnPath(point, origin) then continue end
-			local dx, dz = point.X - origin.X, point.Z - origin.Z
+			local dx, dz = p.X - origin.X, p.Z - origin.Z
 			local dist = dx * dx + dz * dz
 			if ownStart then
 				if not firstDist or dist < firstDist then first, firstDist = disk, dist end
 			elseif not nearestDist or dist < nearestDist then
-				nearest, nearestDist = disk, dist
+				nearest, nearestDist, nearestScore = disk, dist, points
 			end
 		end
-		return first, nearest, other
+		return first, nearest, other, first and 0 or nearestScore
+	end
+
+	-- Start moving in the signal handler. Never wait for a character, GUI, passive
+	-- update or the farming heartbeat here. The normal loop handles recovery.
+	local preview, pending = {}, {}
+	local function chaseNow()
+		if not cfg.gigafarm.maincatcher then return end
+		nextStep = 0
+		if state.stop or state.fasttween or not threads:Get("Autofarm") or not currentField
+			or cfg.gigafarm.field ~= currentFieldName or not availableFields[currentFieldName] then return end
+		local char = localPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local humanoid = char and char:FindFirstChild("Humanoid")
+		if not root or not humanoid or humanoid.Health <= 0 then return end
+		local origin = root.Position
+		if getFieldAt(origin) ~= currentField then return end
+		local now = os.clock()
+		local first, nearest, _, points = coconuts(now, origin)
+		local target = first or nearest
+		if not target or target == lastTarget then return end
+		local p = target.Position
+		humanoid:MoveTo(Vector3.new(p.X, origin.Y, p.Z))
+		giga.waiting, lastOther, exitPoint = false, nil, nil
+		lastTarget, targetSince, nextMove = target, now, now + 0.1
+		status(points and "Main catcher x" .. points or "Catching Combo Coconut")
+	end
+
+	function giga.comboAdded(disk)
+		if not cfg.gigafarm.maincatcher then return end
+		-- Transfer the early target to the actual disk. Do not track it twice.
+		local p = disk.Position
+		if p then
+			for hint in pairs(preview) do
+				local q = hint.Position
+				if math.abs(q.X - p.X) < 0.25 and math.abs(q.Z - p.Z) < 0.25 then
+					preview[hint], tracked.combococonuts[hint] = nil, nil
+					if lastTarget == hint then lastTarget = disk end
+				end
+			end
+		end
+		chaseNow()
+	end
+
+	function giga.comboRemoved(disk)
+		if pending[disk] then
+			pending[disk]:Disconnect()
+			pending[disk] = nil
+		end
+		if lastTarget == disk then chaseNow() end
+	end
+
+	function giga.watchDisk(disk)
+		if pending[disk] then return end
+		local function ready()
+			if pending[disk] then
+				pending[disk]:Disconnect()
+				pending[disk] = nil
+			end
+			if not tracked or disk.Parent ~= workspace.Particles then return end
+			tracked.coconuts[disk] = nil
+			tracked.combococonuts[disk] = true
+			giga.comboAdded(disk)
+		end
+		if disk:FindFirstChild("GuiAttach") then
+			ready()
+		else
+			tracked.coconuts[disk] = os.time()
+			pending[disk] = disk.ChildAdded:Connect(function(child)
+				if child.Name == "GuiAttach" then ready() end
+			end)
+		end
+	end
+
+	local function earlyCombo(effect, data)
+		if effect ~= "FallingCoconut" or type(data) ~= "table" or not data.Combo or not data.Friendly
+			or data.Radius ~= 13 or typeof(data.Pos) ~= "Vector3" or not cfg.gigafarm.maincatcher
+			or not tracked or not currentField or getFieldAt(data.Pos) ~= currentField then return end
+		for disk in pairs(tracked.combococonuts) do
+			local p = disk.Position
+			if p and math.abs(p.X - data.Pos.X) < 0.25 and math.abs(p.Z - data.Pos.Z) < 0.25 then return end
+		end
+		local hint = { Name = true, Position = data.Pos, Points = data.Points,
+			Owner = data.OwnerUserId or data.Owner or data.OwnerId or data.Player }
+		preview[hint], tracked.combococonuts[hint] = true, true
+		task.delay(math.clamp(tonumber(data.Dur) or 0.5, 0.05, 4), function()
+			if not tracked or not preview[hint] then return end
+			preview[hint], tracked.combococonuts[hint] = nil, nil
+			giga.comboRemoved(hint)
+		end)
+		chaseNow()
+	end
+
+	local function bindCombo(event)
+		if not event or event.Name ~= "LocalFX" or not cfg.gigafarm.maincatcher
+			or not (event:IsA("RemoteEvent") or event:IsA("UnreliableRemoteEvent")) then return end
+		connections:Cancel("comboReady")
+		if not connections:Get("comboFX") then
+			connections:Add("comboFX", event.OnClientEvent:Connect(earlyCombo))
+		end
+	end
+
+	function giga.clearCombo()
+		connections:Cancel("comboReady")
+		connections:Cancel("comboFX")
+		for _, conn in pairs(pending) do conn:Disconnect() end
+		table.clear(pending)
+		for hint in pairs(preview) do tracked.combococonuts[hint] = nil end
+		table.clear(preview)
 	end
 
 	local function nearestItem(list, token, origin, now)
@@ -56980,7 +57022,7 @@ do
 			if bestDist and d >= bestDist then continue end
 			local x, z = p.X - center.X, p.Z - center.Z
 			if x * x + z * z > radius2 then continue end
-			if onField(obj, p, now) and not passAreaOnPath(p, origin) then
+			if onField(obj, p, now) then
 				best, bestDist = obj, d
 			end
 		end
@@ -56988,7 +57030,7 @@ do
 	end
 
 	local function assess(now, origin)
-		local first, nearest, other = coconuts(now, origin)
+		local first, nearest, other, score = coconuts(now, origin)
 		if now >= nextRead or (other and not lastOther) then
 			nextRead = now + 1.5
 			readCounters()
@@ -57014,7 +57056,7 @@ do
 			end
 			if lastOther and now - lastOther >= 1 then lastOther = nil end
 		end
-		return first or nearest, first
+		return first or nearest, first, score
 	end
 
 	-- Prefer walkable Atlas waypoints just outside the field, away from neighboring fields.
@@ -57078,7 +57120,7 @@ do
 		nextStep = now + (cfg.gigafarm.maincatcher and 0.05 or 0.2)
 		local origin = getRootPart().Position
 		local coconut = assess(now, origin)
-		local entered = (coconut or #passAreas > 0) and getFieldAt(origin) == currentField
+		local entered = coconut and getFieldAt(origin) == currentField
 		if giga.waiting or entered then
 			nextStep, nextMove = 0, 0
 			stopMovement()
@@ -57103,7 +57145,7 @@ do
 		setField(field)
 		local wasWaiting = giga.waiting
 		local origin = getRootPart().Position
-		local coconut, first = assess(now, origin)
+		local coconut, first, points = assess(now, origin)
 		if giga.waiting then
 			holdOutside(now)
 			return
@@ -57125,10 +57167,8 @@ do
 			return
 		end
 
-		if avoidPassedCombo(now, origin) then return end
 		local shower = not coconut and nearestItem(tracked.showers, false, origin, now)
 		local lob = not coconut and not shower and inspireLobs.pick()
-		if lob and passAreaOnPath(lob.Position, origin) then lob = nil end
 		local target = coconut or shower or lob or nearestItem(tracked.tokenlink, true, origin, now)
 			or nearestItem(tracked.tokens, true, origin, now)
 		if target ~= lastTarget then
@@ -57140,11 +57180,7 @@ do
 			return
 		end
 		if cfg.gigafarm.maincatcher and coconut then
-			local points = scores[coconut]
 			status(points and "Main catcher x" .. points or "Catching Combo Coconut")
-		elseif not target and passAreas[1] then
-			local points = passAreas[1].points
-			status(points and "Skipping Combo x" .. points or "Checking Combo count")
 		else
 			status(coconut and "Catching own x0" or shower and "Catching Star Shower" or lob and "Catching Inspire Lob" or "Tokens in " .. field)
 		end
@@ -57156,6 +57192,7 @@ do
 	end
 
 	function giga.restart()
+		giga.clearCombo()
 		if threads:Get("Autofarm") then
 			threads:Cancel("Autofarm")
 			connections:Cancel("movetofinished")
@@ -57165,11 +57202,13 @@ do
 		nextRead, nextStep, nextMove, nextMoveTime = 0, 0, 0, nil
 		table.clear(skipped)
 		table.clear(locations)
-		table.clear(candidates)
-		table.clear(scores)
-		table.clear(passAreas)
-		sidestepping = false
 		if gigaActive() then
+			if cfg.gigafarm.maincatcher and gameApi.Events then
+				bindCombo(gameApi.Events:FindFirstChild("LocalFX"))
+				if not connections:Get("comboFX") then
+					connections:Add("comboReady", gameApi.Events.ChildAdded:Connect(bindCombo))
+				end
+			end
 			if not connections:Get("gigaPassives") then
 				local event = gameApi.Events and gameApi.Events:FindFirstChild("PlayerAbilityEvent")
 				if event and (event:IsA("RemoteEvent") or event:IsA("UnreliableRemoteEvent")) then
@@ -57191,6 +57230,8 @@ do
 				if disk.Name ~= "WarningDisk" then continue end
 				if disk.Size.X < 10 then
 					tracked.showers[disk] = os.time()
+				elseif disk.Size.X > 20 and disk.Size.X <= 38 and cfg.gigafarm.maincatcher then
+					giga.watchDisk(disk)
 				elseif disk.Size.X > 20 and disk.Size.X <= 38 and disk:FindFirstChild("GuiAttach") then
 					tracked.combococonuts[disk] = true
 				end
@@ -64800,6 +64841,7 @@ do
 end
 
 ScreenGui.Destroying:Connect(function()
+	giga.clearCombo()
 	stopMovement()
 	connections:CancelAll()
 	threads:CancelAll()
@@ -65368,7 +65410,6 @@ do
 
 			do
 				local gigaSettings = cfg.gigafarm
-				if not availableFields[gigaSettings.mainfield] then gigaSettings.mainfield = "None" end
 				if not availableFields[gigaSettings.field] then
 					if gigaActive() and gigaSettings.field ~= "" then
 						gigaSettings.fieldfarm, gigaSettings.maincatcher = false, false
@@ -65388,9 +65429,11 @@ do
 					Tooltip = "Prioritize this field over other tasks.\nOnly chase your own x0 unless Main Combo Catcher is on.\nWait outside for another combo at 35+/40 and 4/5.",
 				})
 				local catcher = farm.AddSwitch("Main Combo Catcher", giga.restart, "gigafarm", "maincatcher", {
-					Tooltip = "Catch all combos on Main Field.\nSkip x2, x3, x13 and x14 elsewhere.\nNo passive wait.",
+					Tooltip = "Catch every multiplier on the selected field.\nYour own x0 comes first. No passive wait.",
 				})
-				farm.AddDropdown("Main Field", availableFields, true, nil, "gigafarm", "mainfield", { Field = true, Start = "None", Width = 250 })
+				farm.AddSwitch("Auto Oil", nil, "gigafarm", "autooil", {
+					Tooltip = "Keep Oil active while Main Combo Catcher is on.\nUses your own supply. No server required.",
+				})
 				local function sendCatcher(name)
 					if not availableZone(name) then
 						ui.Notify("Main Combo Catcher", name .. " is unavailable")
@@ -65420,35 +65463,121 @@ do
 		return string.lower(tostring(name or ""))
 	end
 
+	local function personalOil()
+		return cfg.gigafarm.maincatcher and cfg.gigafarm.autooil
+	end
+
+	local function rememberOil()
+		cache.Materials.Oil = os.time()
+		pcall(saveConfig, true)
+	end
+
+	-- Keep item use off the movement thread and independent of the panel.
+	local function refreshOil()
+		if not personalOil() or state.stop or state.fasttween or not threads:Get("Autofarm")
+			or not buffs or not buffs.Materials or buffs.Materials.Oil or not cache.Materials then return end
+		local last = tonumber(cache.Materials.Oil) or 0
+		if os.time() - last < 600 then return end
+		local char = localPlayer.Character
+		local humanoid = char and char:FindFirstChild("Humanoid")
+		if humanoid and humanoid.Health > 0 and inventory:Use("Oil", true) then rememberOil() end
+	end
+
+	threads:Add("GigaOil", function()
+		while task.wait(1) do
+			if not cfg or not inventory or not state or state.disconnect then return end
+			if personalOil() then pcall(refreshOil) end
+		end
+	end)
+
 	local function api(method, path, body)
-		local base = cfg.gigafarm.server
-		if type(base) ~= "string" or base == "" then
+		local address = cfg.gigafarm.server
+		if type(address) ~= "string" or address == "" then return nil end
+		local headers = { ["Content-Type"] = "application/json" }
+		local base, secret = address:match("^(http://%d+%.%d+%.%d+%.%d+:%d+/client)#([%w_%-]+)$")
+		if base then
+			if #secret ~= 43 then return nil end
+			headers["X-Giga-Client"] = secret
+		elseif address:match("^http://%d+%.%d+%.%d+%.%d+:%d+/[%w_%-]+/*$") then
+			-- Older private LAN servers keep their token in the path.
+			base = address:gsub("/+$", "")
+		else
 			return nil
 		end
 		local ok, resp = pcall(http_request, {
-			Url = (string.gsub(base, "/+$", "")) .. path,
-			Method = method,
-			Headers = { ["Content-Type"] = "application/json" },
+			Url = base .. path, Method = method, Headers = headers,
 			Body = body and HttpService:JSONEncode(body) or nil,
 		})
-		if not ok or type(resp) ~= "table" or not resp.Success or resp.StatusCode ~= 200 then
-			return nil
-		end
-		local ok2, data = pcall(function()
-			return HttpService:JSONDecode(resp.Body)
-		end)
-		return ok2 and data or nil
+		if not ok or not cfg or cfg.gigafarm.server ~= address or type(resp) ~= "table"
+			or not resp.Success or resp.StatusCode ~= 200 then return nil end
+		local decoded, result = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+		if decoded and type(result) == "table" then return result end
+		return nil
 	end
 
 	local srv = controls.gigafarm.AddFolder("Server")
-
-	srv.AddTextBox("Server: http://IP:PORT/TOKEN", function(text)
-		cfg.gigafarm.server = text
+	srv.AddTextBox("Server: http://IP:PORT/client#KEY", function(text)
+		cfg.gigafarm.server = text:match("^%s*(.-)%s*$")
 		saveConfig()
 	end, cfg.gigafarm.server, true)
-
-	srv.AddLabel("Start/Stop: server panel in browser")
+	srv.AddLabel("Use Connection on the local panel")
 	local status = srv.AddLabel("Status: -")
+
+	local function useItem(name)
+		if name == "Oil" and personalOil() then return false end
+		local ok = pcall(function()
+			gameApi:Event("PlayerActivesCommand", { Name = name })
+		end)
+		if ok and name == "Oil" and cache.Materials then rememberOil() end
+		return ok
+	end
+
+	local rows = {}
+	local function syncQueues(snap)
+		local ok, owned = pcall(inventory.Fetch, inventory)
+		if not ok or type(owned) ~= "table" then
+			status.Text = "Status: waiting for inventory"
+			return
+		end
+		local now = os.clock()
+		local stocks, active = {}, {}
+		for _, q in ipairs(snap.queues) do
+			local name = q.item
+			local record = q.items and q.items["acc_" .. me]
+			local used = record and record.v and tonumber(record.v.used) or 0
+			local row = rows[name] or { count = 0, used = used, hold = 0 }
+			row.used = math.max(row.used, used)
+			active[name] = row
+			local count = math.max(0, math.floor(tonumber(owned[name]) or 0))
+			row.count = now >= row.hold and count or math.min(row.count, count)
+			local stock = { count = row.count, used = row.used }
+			if name == "Oil" and personalOil() then stock.reserved = true end
+			stocks[name] = stock
+		end
+		rows = active
+		local endpoint = "/put/acc_" .. me
+		local reply = api("POST", endpoint, { stocks = stocks })
+		if not reply or type(reply.turns) ~= "table" then
+			status.Text = "Status: check connection or account"
+			return
+		end
+		local changed = false
+		for _, q in ipairs(snap.queues) do
+			local name, row = q.item, rows[q.item]
+			local turn = reply.turns[name]
+			if not turn or turn.who ~= me or turn.id == row.handled or row.count < 1
+				or stocks[name].reserved or row.used >= turn.t or reply.now - turn.t >= q.interval then continue end
+			row.handled = turn.id
+			if useItem(name) then
+				row.count -= 1
+				row.used, row.hold = reply.now, os.clock() + 4
+				stocks[name].count, stocks[name].used = row.count, row.used
+				changed = true
+			end
+		end
+		if changed then api("POST", endpoint, { stocks = stocks }) end
+		status.Text = "Status: running (" .. #snap.queues .. ")"
+	end
 
 	local function getCount(item)
 		local ok, owned = pcall(function()
@@ -65472,6 +65601,7 @@ do
 
 	threads:Add("GigaFarm", function()
 		local lastPublish, holdUntil, handledId = 0, 0, nil
+		local address
 
 		while true do
 			task.wait(1)
@@ -65480,6 +65610,11 @@ do
 				return
 			end
 
+			if address ~= cfg.gigafarm.server then
+				address = cfg.gigafarm.server
+				rows, myState = {}, { count = 0, used = 0 }
+				lastPublish, holdUntil, handledId = 0, 0, nil
+			end
 			snap = api("GET", "/all")
 			if not snap or not snap.items or not snap.settings then
 				snap = nil
@@ -65496,7 +65631,7 @@ do
 			local count = tonumber(sv.count) or 1
 			local list, mine = {}, false
 
-			if count <= 1 then
+			if count <= 1 and key(sv.names and sv.names[1]) == "" then
 				list[1] = me
 				mine = true
 			else
@@ -65516,6 +65651,16 @@ do
 				continue
 			end
 
+			if type(snap.queues) == "table" and #snap.queues > 0 then
+				local ok = pcall(syncQueues, snap)
+				if not ok then status.Text = "Status: queue sync failed" end
+				continue
+			end
+			-- Backwards compatibility with a single-item LAN panel.
+			if sv.item == "Oil" and personalOil() then
+				status.Text = "Status: personal Oil"
+				continue
+			end
 			status.Text = "Status: running"
 			local interval = math.max(5, tonumber(sv.interval) or 15)
 
@@ -65556,9 +65701,7 @@ do
 			local turn = snap.turn
 			if turn and turn.who == me and turn.id ~= handledId and snap.now - turn.t < interval and myState.count > 0 then
 				handledId = turn.id
-				pcall(function()
-					gameApi:Event("PlayerActivesCommand", { Name = sv.item })
-				end)
+				if not useItem(sv.item) then continue end
 				myState.count -= 1
 				myState.used = snap.now
 				holdUntil = os.clock() + 4
