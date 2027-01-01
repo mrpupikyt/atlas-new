@@ -271,7 +271,6 @@ local cfg = {
 		balloons = false,
 		textures = false,
 		decorations = false,
-		norender = false,
 		players = false,
 		bssui = false,
 		main = false,
@@ -65209,8 +65208,29 @@ function ui.addOptimization()
 		end, "Enabled", false)
 	end
 
+	-- Session control, independent of saved presets and Max Optimization.
+	local renderOff = false
+	local function set3D(enabled)
+		return RunService:Set3dRenderingEnabled(enabled)
+	end
+	local renderSwitch
+	renderSwitch = folder.AddSwitch("Disable 3D Rendering", function(off)
+		if closed or off == renderOff then return end
+		local ok, result = pcall(set3D, not off)
+		if ok and result ~= false then
+			renderOff = off
+			return
+		end
+		-- Set invokes this callback again. The state check above prevents a retry.
+		renderSwitch.Set(renderOff)
+		ui.Notify("3D Rendering", off and "This client could not disable 3D." or "Could not restore 3D. Try again.")
+	end, nil, nil, {
+		Tooltip = "Starts on each time Atlas loads.\nUncheck to show the world for this session.",
+	})
+
 	ScreenGui.Destroying:Connect(function()
 		closed = true
+		if renderOff then pcall(set3D, true) end
 		table.clear(pending)
 		for key, stop in pairs(running) do
 			stop()
@@ -65298,6 +65318,7 @@ function ui.addOptimization()
 		return mapObjects(function(obj) return obj:IsA("Light") end, "Enabled", false, true)
 	end, "Disable lights on map geometry and decorations.")
 	folder.Toggle(true)
+	renderSwitch.Set(true)
 end
 
 local setupAttempts = 0
@@ -68567,25 +68588,6 @@ Are you sure you want to enable it?]])
 				end, "antilag", "decorations")
 
 				destroyTexturesSwitch.Set(cfg.antilag.textures)
-
-				antiLagFolder.AddSwitch("Disable 3D Rendering", function(n)
-					RunService:Set3dRenderingEnabled(not n)
-
-					if n then
-						local n = Instance.new("Frame")
-						n.Size = UDim2.new(1, 0, 1, 0)
-						n.BackgroundColor3 = Color3.new(0, 0, 0)
-						n.BorderSizePixel = 0
-						n.ZIndex = 0
-						n.Parent = ScreenGui
-					else
-						local n = ScreenGui:FindFirstChild("Frame")
-
-						if n then
-							n:Destroy()
-						end
-					end
-				end, "antilag", "norender")
 
 				antiLagFolder.AddSwitch("Hide BSS UI", function(n)
 					localPlayer.PlayerGui.ScreenGui.Enabled = not n
