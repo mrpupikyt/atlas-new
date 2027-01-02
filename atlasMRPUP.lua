@@ -34,7 +34,8 @@ local http_request = (function(rawRequest)
 		if endpoint then
 			return type(headers) == "table" and type(headers["X-Giga-Client"]) == "string"
 				and #headers["X-Giga-Client"] == 43 and (endpoint == "all" or endpoint == "turn"
-				or endpoint:match("^put/acc_[a-z0-9_]+$") ~= nil)
+				or endpoint:match("^put/acc_[a-z0-9_]+$") ~= nil
+				or endpoint:match("^return/acc_[a-z0-9_]+$") ~= nil)
 		end
 		if url:find("^https://discord%.com/api/webhooks/") or url:find("^https://discordapp%.com/api/webhooks/") then
 			return true
@@ -56752,11 +56753,75 @@ do
 		return manual == "now" or manual == "combo"
 	end
 
+	-- One local request per exit. Network calls run separately from movement.
+	local reentry
+	local function requestReturn()
+		local address = cfg.gigafarm.server
+		if reentry or type(address) ~= "string" or address == "" then return end
+		reentry = {
+			field = cfg.gigafarm.field, job = game.JobId ~= "" and game.JobId or "local",
+			ticket = HttpService:GenerateGUID(false), permit = 0, busyUntil = 0,
+		}
+		giga.waiting = true
+		nextStep, nextMove = 0, 0
+	end
+
+	local function recordReturn(now, origin, anyCombo, first)
+		local turn = reentry
+		if not turn then return end
+		if anyCombo then turn.busyUntil = now + 0.8 end
+		if first then turn.started = true end
+		turn.inside = getFieldAt(origin) == currentField
+		turn.charged = (combo == nil and not turn.started) or (combo ~= nil and combo >= 35)
+		turn.observed = now
+		-- Keep an already spawned private x0 in reach while still on the field.
+		-- Never let a shared disk or a timer pull another account across the border.
+		if not (first and turn.inside) and (now >= turn.permit
+			or (not turn.inside and not first and now < turn.busyUntil)) then
+			giga.waiting = true
+		end
+	end
+
+	function giga.syncReturn(api, me)
+		local turn = reentry
+		if not turn or not turn.observed or not gigaActive() or state.stop or state.fasttween then return end
+		local sent = os.clock()
+		if sent - turn.observed > 1.5 then return end
+		local result = api("POST", "/return/acc_" .. me, {
+			ticket = turn.ticket, job = turn.job, field = turn.field,
+			busy = sent < turn.busyUntil, inside = turn.inside, charged = turn.charged,
+		})
+		if not cfg or reentry ~= turn or turn.field ~= cfg.gigafarm.field then return end
+		-- A delayed reply cannot renew a stale permission. The server keeps the
+		-- position for longer than the client's local permission.
+		if not result or os.clock() - sent >= 3 then
+			turn.position = nil
+			return
+		end
+		if result.state == "done" then
+			reentry = nil
+		elseif result.state == "enter" or result.state == "wait" then
+			turn.position = result.position
+			turn.permit = result.state == "enter" and sent + 3 or 0
+		else
+			return
+		end
+		nextStep = 0
+	end
+
+	local function outsideStatus()
+		if holding() then return "Outside - press Return to field" end
+		if not reentry then return "Waiting outside for Combo" end
+		if not reentry.position then return "Waiting for GigaFarm server" end
+		return "Field return queue #" .. reentry.position
+	end
+
 	local function setExit(mode)
 		local returning = holding()
 		manual = mode
 		if holding() then
 			giga.waiting, lastOther, skipAutoWait = true, nil, false
+			reentry = nil
 		elseif returning then
 			-- A manual return wins over automatic 35/40 + 4/5 for this charge.
 			giga.waiting, lastOther, skipAutoWait = false, nil, true
@@ -56862,7 +56927,8 @@ do
 				return
 			end
 			setExit(nil)
-			status("Returning to " .. cfg.gigafarm.field)
+			if getFieldAt(getRootPart().Position) ~= currentField then requestReturn() end
+			status(reentry and "Joining field queue" or "Returning to " .. cfg.gigafarm.field)
 		elseif manual == "armed" and mode == "combo" then
 			setExit(nil)
 		elseif not gigaActive() or not availableZone(cfg.gigafarm.field) then
@@ -56920,11 +56986,12 @@ do
 	local function coconuts(now, origin)
 		local main = cfg.gigafarm.maincatcher
 		local first, nearest, firstDist, nearestDist, nearestScore
-		local other = false
+		local other, anyCombo = false, false
 		for disk in pairs(tracked.combococonuts) do
 			if not (disk.Name == true or disk.Parent) then continue end
 			local p = disk.Position
 			if not p or not onField(disk, p, now) then continue end
+			anyCombo = true
 			local points, owner = pointsAndOwner(disk)
 			local ownStart = points == 0 and (not owner or mine(owner))
 			if not main and not ownStart then
@@ -56940,7 +57007,7 @@ do
 				nearest, nearestDist, nearestScore = disk, dist, points
 			end
 		end
-		return first, nearest, other, first and 0 or nearestScore
+		return first, nearest, other, first and 0 or nearestScore, anyCombo
 	end
 
 	-- Start moving in the signal handler. Never wait for a character, GUI, passive
@@ -56948,6 +57015,7 @@ do
 	local preview, pending = {}, {}
 	local function chaseNow()
 		if holding() or not cfg.gigafarm.maincatcher then return end
+		if reentry and (giga.waiting or os.clock() >= reentry.permit) then return end
 		nextStep = 0
 		if state.stop or state.fasttween or not threads:Get("Autofarm") or not currentField
 			or cfg.gigafarm.field ~= currentFieldName or not availableFields[currentFieldName] then return end
@@ -57090,7 +57158,7 @@ do
 			giga.waiting = true
 			return nil
 		end
-		local first, nearest, other, score = coconuts(now, origin)
+		local first, nearest, other, score, anyCombo = coconuts(now, origin)
 		if now >= nextRead or (other and not lastOther) then
 			nextRead = now + (manual == "armed" and 0.2 or 1.5)
 			readCounters()
@@ -57118,9 +57186,11 @@ do
 				if not lastOther or now - lastOther >= 1 then giga.waiting = false end
 			elseif not skipAutoWait and other and combo and combo >= 35 and inspire == 4 then
 				giga.waiting = true
+				requestReturn()
 			end
 			if lastOther and now - lastOther >= 1 then lastOther = nil end
 		end
+		if reentry then recordReturn(now, origin, anyCombo, first) end
 		return first or nearest, first, score
 	end
 
@@ -57165,7 +57235,7 @@ do
 		if getFieldAt(root) ~= currentField then
 			if exitPoint or lastTarget then getHumanoid():MoveTo(root) end
 			exitPoint, lastTarget = nil, nil
-			status(holding() and "Outside - press Return to field" or "Waiting outside for Combo")
+			status(outsideStatus())
 			return
 		end
 		if now < nextMove then return end
@@ -57267,7 +57337,8 @@ do
 			setExit(nil)
 			skipAutoWait = false
 		end
-		giga.waiting, lastOther, exitPoint, lastTarget = holding(), nil, nil, nil
+		if reentry and (not gigaActive() or reentry.field ~= cfg.gigafarm.field) then reentry = nil end
+		giga.waiting, lastOther, exitPoint, lastTarget = holding() or reentry ~= nil, nil, nil, nil
 		nextRead, nextStep, nextMove, nextMoveTime = 0, 0, 0, nil
 		table.clear(skipped)
 		table.clear(locations)
@@ -65585,6 +65656,14 @@ do
 		if decoded and type(result) == "table" then return result end
 		return nil
 	end
+
+	-- Return coordination also works when the panel's item queues are stopped.
+	threads:Add("GigaReturn", function()
+		while task.wait(0.45) do
+			if not cfg or not state or state.disconnect then return end
+			giga.syncReturn(api, me)
+		end
+	end)
 
 	local srv = controls.gigafarm.AddFolder("Server")
 	srv.AddTextBox("Server: http://IP:PORT/client#KEY", function(text)
