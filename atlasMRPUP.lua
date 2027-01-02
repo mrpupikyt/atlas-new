@@ -154,7 +154,7 @@ local cfg = {
 		jumpshortcuts = false,
 		cannon = false,
 	},
-	gigafarm = { server = "", fieldfarm = false, maincatcher = false, autooil = false, coconutspawner = false, inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
+	gigafarm = { server = "", fieldfarm = false, altsprinkler = true, maincatcher = false, autooil = false, coconutspawner = false, inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
 	autofarm = {
 		enabled = false,
 		autosprinkler = false,
@@ -45108,6 +45108,10 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end))
 		end))
 
+		farmState.BuildSprinkler = function()
+			return gameApi:Event("PlayerActivesCommand", { Name = "Sprinkler Builder" })
+		end
+
 		farmState.Place = function(farm, positions, sprinklerName)
 			if sprinklerName then
 				for k in pairs(tracked.sprinklers) do
@@ -45140,7 +45144,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 					task.wait(0.1)
 				end
 
-				gameApi:Event("PlayerActivesCommand", { Name = "Sprinkler Builder" })
+				farmState.BuildSprinkler()
 
 				if #positions > 1 and i < #positions then
 					task.wait(0.8)
@@ -45148,47 +45152,32 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 			end
 		end
 
-		farmState.Handle = function(farm)
-			local EquippedSprinkler = gameApi:Cache("EquippedSprinkler")
-
-			if EquippedSprinkler == "The Supreme Saturator" or EquippedSprinkler == "Basic Sprinkler" then
-				farm:Place({
-					cfg.autofarm.sprinklerpos == "Top" and position + Vector3.new(0, 0, -vector.Z / 4) or cfg.autofarm.sprinklerpos == "Bottom" and position + Vector3.new(0, 0, vector.Z / 4) or position,
-				}, EquippedSprinkler)
-			elseif EquippedSprinkler == "Silver Soakers" then
-				local place = farm.Place
-				local spots = {}
-				local spotA = position + Vector3.new(-12, 0, -12)
-				local spotB = position + Vector3.new(12, 0, 12)
-				spots[1] = spotA
-				spots[2] = spotB
-				place(farm, spots, EquippedSprinkler)
-			elseif EquippedSprinkler ~= "Golden Gushers" then
-				if EquippedSprinkler == "Diamond Drenchers" then
-					local place = farm.Place
-					local spots = {}
-					local spotA = position + Vector3.new(-16, 0, 0)
-					local spotB = position + Vector3.new(16, 0, 0)
-					local spotC = position + Vector3.new(0, 0, 16)
-					local spotD = position + Vector3.new(0, 0, -16)
-					spots[1] = spotA
-					spots[2] = spotB
-					spots[3] = spotC
-					spots[4] = spotD
-					place(farm, spots, EquippedSprinkler)
-				end
-			else
-				local place = farm.Place
-				local spots = {}
-				local spotA = position + Vector3.new(12, 0, -12)
-				local spotB = position + Vector3.new(-16, 0, -12)
-				local spotC = position + Vector3.new(0, 0, 12)
-				spots[1] = spotA
-				spots[2] = spotB
-				spots[3] = spotC
-				place(farm, spots, EquippedSprinkler)
+		-- Both farming loops use the same equipment, spacing and position setting.
+		farmState.SprinklerSpots = function()
+			local name = gameApi:Cache("EquippedSprinkler")
+			if name == "The Supreme Saturator" or name == "Basic Sprinkler" then
+				local side = cfg.autofarm.sprinklerpos
+				local spot = side == "Top" and position + Vector3.new(0, 0, -vector.Z / 4)
+					or side == "Bottom" and position + Vector3.new(0, 0, vector.Z / 4) or position
+				return { spot }, name
+			elseif name == "Silver Soakers" then
+				return { position + Vector3.new(-12, 0, -12), position + Vector3.new(12, 0, 12) }, name
+			elseif name == "Golden Gushers" then
+				return {
+					position + Vector3.new(12, 0, -12), position + Vector3.new(-16, 0, -12),
+					position + Vector3.new(0, 0, 12),
+				}, name
+			elseif name == "Diamond Drenchers" then
+				return {
+					position + Vector3.new(-16, 0, 0), position + Vector3.new(16, 0, 0),
+					position + Vector3.new(0, 0, 16), position + Vector3.new(0, 0, -16),
+				}, name
 			end
+		end
 
+		farmState.Handle = function(farm)
+			local spots, name = farmState.SprinklerSpots()
+			if spots then farm:Place(spots, name) end
 			farm.field = currentFieldName
 		end
 
@@ -57386,6 +57375,68 @@ do
 		end
 	end
 
+	-- Advance one placement at a time. Never block the combo and exit checks
+	-- with walkTo or task.wait while walking, settling or waiting for the Builder.
+	local sprinklerPlan
+	local function altSprinklerStep(now, origin)
+		local options = cfg.gigafarm
+		if not options.altsprinkler or not options.fieldfarm or options.maincatcher
+			or farmState.field == currentFieldName then return false end
+		local plan = sprinklerPlan
+		if not plan or plan.zone ~= currentField or plan.character ~= localPlayer.Character then
+			plan = { zone = currentField, character = localPlayer.Character, index = 1, retry = 0, cooldown = 0 }
+			sprinklerPlan = plan
+		end
+		if now < plan.retry then return false end
+		if not plan.spots then
+			-- No sprinkler equipped or inventory still loading: keep farming.
+			plan.retry = now + 10
+			plan.spots = farmState.SprinklerSpots()
+			if not plan.spots then return false end
+			plan.retry = 0
+			for i, point in ipairs(plan.spots) do
+				if getFieldAt(point) ~= currentField then plan.spots[i] = position end
+			end
+		end
+
+		local spot = plan.spots[plan.index]
+		local humanoid = getHumanoid()
+		if humanoid.Health <= 0 then return false end
+		if lastTarget then lastTarget, nextMove, plan.ready, plan.deadline = nil, 0, nil, nil end
+		status("Sprinkler " .. plan.index .. "/" .. #plan.spots)
+		if distanceTo(spot, true) > 4 then
+			plan.ready = nil
+			plan.deadline = plan.deadline or now + 6
+			if now >= plan.deadline then
+				-- An obstructed spot must not lock an alt out of farming.
+				plan.deadline, plan.retry = nil, now + 15
+				humanoid:MoveTo(origin)
+				return false
+			end
+			if now >= nextMove then
+				humanoid:MoveTo(spot)
+				nextMove = now + 0.35
+			end
+		elseif not plan.ready then
+			plan.deadline = nil
+			humanoid:MoveTo(origin)
+			if now < plan.cooldown then return true end
+			if plan.index > 1 then disableJumpRequests() end
+			plan.ready = now + (plan.index > 1 and 0.2 or 0.1)
+		elseif now >= plan.ready then
+			plan.ready, plan.retry = nil, now + 10
+			if farmState.BuildSprinkler() == false then return false end
+			plan.retry, plan.cooldown, nextMove = 0, now + 0.8, 0
+			farmState.field = nil
+			if plan.index == #plan.spots then
+				farmState.field, sprinklerPlan = currentFieldName, nil
+			else
+				plan.index += 1
+			end
+		end
+		return true
+	end
+
 	function giga.due()
 		return os.clock() >= nextStep
 	end
@@ -57433,6 +57484,7 @@ do
 		charge.stopped = nil
 		local shower = not coconut and nearestItem(tracked.showers, false, origin, now)
 		local lob = not coconut and not shower and inspireLobs.pick()
+		if not coconut and not shower and not lob and altSprinklerStep(now, origin) then return end
 		local target = coconut or shower or lob or nearestItem(tracked.tokenlink, true, origin, now)
 			or nearestItem(tracked.tokens, true, origin, now)
 		if target ~= lastTarget then
@@ -57467,6 +57519,7 @@ do
 			setExit(nil)
 			skipAutoWait = false
 		end
+		if sprinklerPlan and sprinklerPlan.zone.Name ~= cfg.gigafarm.field then sprinklerPlan = nil end
 		if reentry and (not gigaActive() or reentry.field ~= cfg.gigafarm.field) then reentry = nil end
 		giga.waiting, lastOther, exitPoint, lastTarget = holding() or reentry ~= nil, nil, nil, nil
 		nextRead, nextStep, nextMove, nextMoveTime = 0, 0, 0, nil
@@ -65697,6 +65750,9 @@ do
 					if not gigaSettings.maincatcher then giga.restart() end
 				end, "gigafarm", "fieldfarm", {
 					Tooltip = "Prioritize this field over other tasks.\nOnly chase your own x0 unless Main Combo Catcher is on.\nWait outside for another combo at 35+/40 and 4/5.",
+				})
+				farm.AddSwitch("Auto Sprinkler (Alts)", nil, "gigafarm", "altsprinkler", {
+					Tooltip = "Place equipped sprinklers on the selected field. Resumes after your x0, Star Shower or Inspire.\nDoes not affect Main Combo Catcher.",
 				})
 				farm.AddSwitch("Coconut Spawner (39/40)", giga.changeSpawner, "gigafarm", "coconutspawner", {
 					Tooltip = "With Farm Selected Field, use up to 4 Coconuts while collecting Inspire.\nAt 39/40 wait for the server turn, then use the last Coconut on the field.\nMain Combo Catcher ignores this option.",
