@@ -154,7 +154,7 @@ local cfg = {
 		jumpshortcuts = false,
 		cannon = false,
 	},
-	gigafarm = { server = "", fieldfarm = false, maincatcher = false, autooil = false, inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
+	gigafarm = { server = "", fieldfarm = false, maincatcher = false, autooil = false, coconutspawner = false, inspirelobs = true, field = "", comboslot = 6, inspireslot = 4 },
 	autofarm = {
 		enabled = false,
 		autosprinkler = false,
@@ -55496,7 +55496,7 @@ Content-Disposition: form-data; name="file[0]"; filename="image.png"
 							end
 						end
 
-						if not (not cfg.convert.coconut or not (cfg.convert.coconutAt <= bagFill)) then
+						if not (giga.spawning and giga.spawning()) and not (not cfg.convert.coconut or not (cfg.convert.coconutAt <= bagFill)) then
 							local ok22 = not cache.Materials.coconut
 
 							if not ok22 then
@@ -56755,12 +56755,12 @@ do
 
 	-- One local request per exit. Network calls run separately from movement.
 	local reentry
-	local function requestReturn()
+	local function requestReturn(stay)
 		local address = cfg.gigafarm.server
 		if reentry or type(address) ~= "string" or address == "" then return end
 		reentry = {
 			field = cfg.gigafarm.field, job = game.JobId ~= "" and game.JobId or "local",
-			ticket = HttpService:GenerateGUID(false), permit = 0, busyUntil = 0,
+			ticket = HttpService:GenerateGUID(false), permit = 0, busyUntil = 0, stay = stay,
 		}
 		giga.waiting = true
 		nextStep, nextMove = 0, 0
@@ -56769,9 +56769,10 @@ do
 	local function recordReturn(now, origin, anyCombo, first)
 		local turn = reentry
 		if not turn then return end
-		if anyCombo then turn.busyUntil = now + 0.8 end
+		if anyCombo then turn.busyUntil, turn.canSpawn = now + 0.8, false end
 		if first then turn.started = true end
 		turn.inside = getFieldAt(origin) == currentField
+		if anyCombo or not turn.inside then turn.stay = nil end
 		turn.charged = (combo == nil and not turn.started) or (combo ~= nil and combo >= 35)
 		turn.observed = now
 		-- Keep an already spawned private x0 in reach while still on the field.
@@ -56796,6 +56797,7 @@ do
 		-- position for longer than the client's local permission.
 		if not result or os.clock() - sent >= 3 then
 			turn.position = nil
+			turn.canSpawn = false
 			return
 		end
 		if result.state == "done" then
@@ -56803,6 +56805,8 @@ do
 		elseif result.state == "enter" or result.state == "wait" then
 			turn.position = result.position
 			turn.permit = result.state == "enter" and sent + 3 or 0
+			turn.canSpawn = result.state == "enter" and result.canSpawn == true
+			if (turn.position or 1) > 1 or result.occupied then turn.stay = nil end
 		else
 			return
 		end
@@ -56836,6 +56840,114 @@ do
 		end
 	end
 
+	local status
+	-- Inspire adds five at a time. The remainder tells us how many single
+	-- coconuts are already included, even if the option was enabled mid-cycle.
+	local charge = { prepared = 0, nextUse = 0 }
+	function giga.spawning()
+		local options = cfg.gigafarm
+		return options.coconutspawner and options.fieldfarm and not options.maincatcher
+	end
+
+	local function resetCharge()
+		charge.last, charge.prepared, charge.launched = nil, 0, nil
+		charge.pending, charge.empty, charge.before = nil, nil, nil
+		-- Keep the item cooldown across a passive reset or a field change.
+	end
+
+	local function observeCharge(first)
+		if first or (combo and charge.last and combo < charge.last) then resetCharge() end
+		if first or combo == nil or combo >= 40 then return end
+		charge.last = combo
+		local singles = combo % 5
+		charge.prepared = math.max(charge.prepared, singles)
+		if charge.pending and singles ~= charge.pending then charge.pending = nil end
+	end
+
+	function giga.changeSpawner(enabled)
+		if not enabled and reentry and reentry.stay then
+			reentry, giga.waiting = nil, holding()
+		end
+		nextRead, nextStep, nextMove = 0, 0, 0
+	end
+
+	local function tryCoconut(now, final)
+		if now < charge.nextUse then return end
+		local materials = cache.Materials
+		local last = materials and tonumber(materials.coconut)
+		if last and os.time() - last < 10 then return end
+		if final then
+			local turn = reentry
+			if combo ~= 39 or not turn or not turn.inside or not turn.canSpawn
+				or now >= turn.permit or now < turn.busyUntil or turn.started then return end
+		elseif (charge.prepared >= 4 and not charge.pending) or combo >= 39 then
+			return
+		end
+		charge.nextUse = now + 2
+		local fetched, owned = pcall(inventory.Fetch, inventory)
+		if not fetched or type(owned) ~= "table" then return end
+		local count = tonumber(owned.Coconut) or 0
+		if charge.launched or charge.pending then
+			-- Retry an ignored command only when neither the charge nor stock
+			-- changed through a full cooldown. Never pay twice for a delayed HUD.
+			if count ~= charge.before then return end
+			if charge.pending then charge.prepared -= 1 end
+			charge.launched, charge.pending = nil, nil
+		end
+		if count < 1 then charge.empty = true return end
+		local before = combo
+		local ok, used = pcall(inventory.Use, inventory, "Coconut", true)
+		charge.empty = not (ok and used)
+		if charge.empty then return end
+		charge.nextUse = os.clock() + 10.1
+		charge.before = count
+		if materials then materials.coconut = os.time() end
+		if final then
+			charge.launched = true
+		else
+			-- A sent command is not proof of 39/40. Wait for the real counter
+			-- to change before preparing another coconut.
+			charge.pending = before % 5
+			charge.prepared += 1
+		end
+		nextRead = 0
+	end
+
+	local function standStill(origin, text)
+		if not charge.stopped or lastTarget then
+			getHumanoid():MoveTo(origin)
+			lastTarget, nextMove, charge.stopped = nil, 0, true
+		end
+		status(text)
+	end
+
+	-- Only called after the selected field has actually been reached.
+	local function spawnStep(now, origin)
+		if not giga.spawning() or not combo or combo >= 40 or now < resetUntil then return false end
+		if combo < 39 then
+			tryCoconut(now, false)
+			if combo >= 35 and not charge.empty then
+				-- Another batch of five could bypass 39 while the item cools down.
+				standStill(origin, "Preparing 39/40 - " .. charge.prepared .. "/4")
+				return true
+			end
+			return false
+		end
+		local turn = reentry
+		if not turn then
+			standStill(origin, "39/40 - connect GigaFarm server")
+			return true
+		end
+		if not turn.canSpawn or now >= turn.permit or now < turn.busyUntil then
+			standStill(origin, "39/40 - waiting for permission")
+			return true
+		end
+		tryCoconut(now, true)
+		if charge.empty then return false end -- keep collecting Inspire if out of stock
+		standStill(origin, charge.launched and "Waiting for own x0" or "39/40 - Coconut cooldown")
+		return true
+	end
+
 	local function passiveKey(name)
 		local id = tostring(name or ""):lower():gsub("[^a-z]", "")
 		if id == "combococonuts" or id == "combococonut" then return "combo" end
@@ -56855,6 +56967,7 @@ do
 					counters[key] = tonumber(update.Values[1])
 				end
 				if key == "combo" and counters.combo ~= nil then
+					if counters.combo == 0 and charge.last and charge.last > 0 then resetCharge() end
 					resetUntil = 0
 					if counters.combo < 35 then skipAutoWait = false end
 					if manual == "armed" and counters.combo >= 35 and counters.combo <= 40 then
@@ -56912,7 +57025,7 @@ do
 		if os.clock() < resetUntil and combo and combo >= 35 then combo = 0 end
 	end
 
-	local function status(text)
+	status = function(text)
 		if giga.status and giga.status.Text ~= text then giga.status.Text = text end
 		if giga.meters then
 			local value = "Combo " .. (combo or "?") .. "/40    Inspire " .. (inspire or "?") .. "/5"
@@ -57160,9 +57273,10 @@ do
 		end
 		local first, nearest, other, score, anyCombo = coconuts(now, origin)
 		if now >= nextRead or (other and not lastOther) then
-			nextRead = now + (manual == "armed" and 0.2 or 1.5)
+			nextRead = now + ((manual == "armed" or giga.spawning()) and 0.2 or 1.5)
 			readCounters()
 		end
+		observeCharge(first)
 		if first or (combo and combo < 35) then skipAutoWait = false end
 		if manual == "armed" and combo and combo >= 35 and not first then
 			setExit("combo")
@@ -57174,6 +57288,14 @@ do
 				counters.combo, combo = nil, 0
 			end
 			resetUntil = now + 3
+			giga.waiting, lastOther = false, nil
+		elseif giga.spawning() and combo == 39 and not charge.launched then
+			-- On an empty field ask for the exclusive turn without leaving.
+			-- A competing spawner or an active chain forces a wait outside.
+			if not reentry then requestReturn(not anyCombo) end
+			giga.waiting = anyCombo or (reentry ~= nil and not reentry.stay and not reentry.canSpawn)
+			lastOther = nil
+		elseif giga.spawning() and not charge.empty then
 			giga.waiting, lastOther = false, nil
 		elseif cfg.gigafarm.maincatcher then
 			giga.waiting, lastOther = false, nil
@@ -57281,8 +57403,13 @@ do
 		local wasWaiting = giga.waiting
 		local origin = getRootPart().Position
 		local coconut, first, points = assess(now, origin)
+		if giga.waiting and giga.spawning() and reentry and reentry.stay and reentry.inside then
+			standStill(origin, "39/40 - waiting for permission")
+			return
+		end
 		if giga.waiting then
 			holdOutside(now)
+			charge.stopped = nil
 			return
 		end
 		if exitPoint then
@@ -57302,6 +57429,8 @@ do
 			return
 		end
 
+		if not coconut and spawnStep(now, origin) then return end
+		charge.stopped = nil
 		local shower = not coconut and nearestItem(tracked.showers, false, origin, now)
 		local lob = not coconut and not shower and inspireLobs.pick()
 		local target = coconut or shower or lob or nearestItem(tracked.tokenlink, true, origin, now)
@@ -57328,6 +57457,7 @@ do
 
 	function giga.restart()
 		giga.clearCombo()
+		charge.stopped = nil
 		if threads:Get("Autofarm") then
 			threads:Cancel("Autofarm")
 			connections:Cancel("movetofinished")
@@ -65568,6 +65698,9 @@ do
 				end, "gigafarm", "fieldfarm", {
 					Tooltip = "Prioritize this field over other tasks.\nOnly chase your own x0 unless Main Combo Catcher is on.\nWait outside for another combo at 35+/40 and 4/5.",
 				})
+				farm.AddSwitch("Coconut Spawner (39/40)", giga.changeSpawner, "gigafarm", "coconutspawner", {
+					Tooltip = "With Farm Selected Field, use up to 4 Coconuts while collecting Inspire.\nAt 39/40 wait for the server turn, then use the last Coconut on the field.\nMain Combo Catcher ignores this option.",
+				})
 				local catcher = farm.AddSwitch("Main Combo Catcher", giga.restart, "gigafarm", "maincatcher", {
 					Tooltip = "Catch every multiplier on the selected field.\nYour own x0 comes first. No passive wait.",
 				})
@@ -65686,12 +65819,14 @@ do
 	end
 
 	local function useItem(name)
+		if name == "Coconut" and giga.spawning() then return false end
 		if name == "Oil" and personalOil() then return false end
 		if name == "Bloom Shaker" and not bloomReady() then return false end
 		local ok = pcall(function()
 			gameApi:Event("PlayerActivesCommand", { Name = name })
 		end)
 		if ok and name == "Oil" and cache.Materials then rememberOil() end
+		if ok and name == "Coconut" and cache.Materials then cache.Materials.coconut = os.time() end
 		return ok
 	end
 
@@ -65714,6 +65849,7 @@ do
 			local count = math.max(0, math.floor(tonumber(owned[name]) or 0))
 			row.count = now >= row.hold and count or math.min(row.count, count)
 			local stock = { count = row.count, used = row.used }
+			if name == "Coconut" and giga.spawning() then stock.reserved = true end
 			if name == "Oil" and personalOil() then stock.reserved = true end
 			if name == "Bloom Shaker" and not bloomReady() then stock.reserved = true end
 			stocks[name] = stock
@@ -65821,6 +65957,10 @@ do
 				continue
 			end
 			-- Backwards compatibility with a single-item LAN panel.
+			if sv.item == "Coconut" and giga.spawning() then
+				status.Text = "Status: personal Coconut"
+				continue
+			end
 			if sv.item == "Oil" and personalOil() then
 				status.Text = "Status: personal Oil"
 				continue
